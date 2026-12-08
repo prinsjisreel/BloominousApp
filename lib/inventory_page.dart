@@ -48,6 +48,12 @@ class _InventoryPageState extends State<InventoryPage> {
       'Stuffed Toys',
       'Wines',
       'Bouquets',
+      'Flower Baskets',
+      'Box Arrangements',
+      'Sympathy Flowers',
+      'Wedding Flowers',
+      'Single Stems',
+      'Bundle',
       'Other Items'
     ];
 

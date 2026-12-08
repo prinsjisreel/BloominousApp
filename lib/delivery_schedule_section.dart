@@ -14,6 +14,10 @@ class DeliveryScheduleSection extends StatelessWidget {
   final VoidCallback onPickDate;
   final ValueChanged<DeliverySlot> onSlotSelected;
 
+  // ASAP only: the optional "deliver by" time today ('HH:mm', or null = none).
+  final String? asapTime;
+  final VoidCallback onPickAsapTime;
+
   const DeliveryScheduleSection({
     super.key,
     required this.isScheduled,
@@ -22,6 +26,8 @@ class DeliveryScheduleSection extends StatelessWidget {
     required this.onModeChanged,
     required this.onPickDate,
     required this.onSlotSelected,
+    this.asapTime,
+    required this.onPickAsapTime,
   });
 
   static const Color _accent = Color(0xFFF4B400);
@@ -36,6 +42,16 @@ class DeliveryScheduleSection extends StatelessWidget {
     // "Manila now" is read once per redraw so every chip below agrees with the others.
     final now = DeliveryScheduleRules.manilaNow();
 
+    // Ask for the shop hours (only the first call does anything), and redraw
+    // this card whenever they arrive so the note and time windows are accurate.
+    DeliveryScheduleRules.loadStoreHours();
+    return ValueListenableBuilder<int>(
+      valueListenable: DeliveryScheduleRules.hoursVersion,
+      builder: (context, _, __) => _buildCard(context, now, isDark, textColor, subColor, fieldColor),
+    );
+  }
+
+  Widget _buildCard(BuildContext context, DateTime now, bool isDark, Color textColor, Color subColor, Color fieldColor) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -68,9 +84,46 @@ class DeliveryScheduleSection extends StatelessWidget {
               ? 'Choose a day and a 2-hour window. Florists need at least '
               '${DeliveryScheduleRules.leadMinutes ~/ 60} hours to prepare, and you can book up to '
               '${DeliveryScheduleRules.maxDaysAhead} days ahead (Philippine time).'
-              : 'We will prepare and deliver your flowers as soon as we can.',
+              : 'We will prepare your flowers right away. Tell us the time you want them delivered today.',
           style: TextStyle(fontSize: 11, height: 1.4, color: subColor),
         ),
+
+        // ASAP: an optional exact time today ("deliver by").
+        if (!isScheduled) ...[
+          const SizedBox(height: 12),
+          InkWell(
+            borderRadius: BorderRadius.circular(16),
+            onTap: onPickAsapTime,
+            child: Container(
+              padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 18),
+              decoration: BoxDecoration(color: fieldColor, borderRadius: BorderRadius.circular(16)),
+              child: Row(
+                children: [
+                  const Icon(Icons.schedule, color: _accent, size: 20),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Text(
+                      asapTime == null || asapTime!.isEmpty
+                          ? 'Set a delivery time today (required)'
+                          : 'Deliver by ${DeliveryScheduleRules.asapTimeLabel(asapTime!)} today',
+                      style: TextStyle(
+                        fontSize: 14,
+                        color: (asapTime == null || asapTime!.isEmpty) ? subColor : textColor,
+                        fontWeight: (asapTime == null || asapTime!.isEmpty) ? FontWeight.normal : FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  Icon(Icons.keyboard_arrow_down, color: subColor),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            'Between ${DeliveryScheduleRules.storeHoursText()}, at least ${DeliveryScheduleRules.asapLeadMinutes} minutes from now (Philippine time).',
+            style: TextStyle(fontSize: 11, height: 1.4, color: subColor),
+          ),
+        ],
 
         if (isScheduled) ...[
           const SizedBox(height: 14),

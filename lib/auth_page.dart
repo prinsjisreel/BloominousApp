@@ -15,6 +15,7 @@ import 'registration_risk_service.dart';
 import 'email_verification_service.dart';
 import 'email_verification_pending_page.dart';
 import 'forgot_password_page.dart';
+import 'email_check_service.dart';
 
 class AuthPage extends StatefulWidget {
   final bool returnAfterLogin;
@@ -115,11 +116,33 @@ class _AuthPageState extends State<AuthPage> {
     }
   }
 
+  /// The staff role ('admin', 'super-admin', 'staff', 'employee', 'delivery') of this account,
+  /// or null when it is a normal customer. Employee / admin accounts must never be treated as
+  /// customers, so the customer login uses this to turn them away.
+  Future<String?> _staffRoleOf(String uid, String email) async {
+    try {
+      final byUid = await _firestore.collection('users').doc(uid).get();
+      String? role = byUid.data()?['role']?.toString();
+      if (role == null || role.isEmpty) {
+        final byEmail = await _firestore.collection('users').where('email', isEqualTo: email.toLowerCase()).limit(1).get();
+        if (byEmail.docs.isNotEmpty) role = byEmail.docs.first.data()['role']?.toString();
+      }
+      if (role == null || role.isEmpty || role == 'customer') return null;
+      return role;
+    } catch (e) {
+      debugPrint('Could not check the account role: $e');
+      return null; // cannot tell: do not block a real customer
+    }
+  }
+
   Future<void> _checkExistingSession() async {
     final user = FirebaseAuth.instance.currentUser;
     if (user != null && !user.isAnonymous) {
       final email = user.email;
       if (email == null) return;
+
+      // An employee / admin who is already signed in is not a customer: do not open the customer profile.
+      if (await _staffRoleOf(user.uid, email) != null) return;
 
       final customerDoc = await _firestore.collection('customers').doc(user.uid).get();
 
@@ -227,26 +250,25 @@ class _AuthPageState extends State<AuthPage> {
     setState(() => _isLoading = true);
 
     try {
-      final employeeQuery = await _firestore.collection('users').where('email', isEqualTo: email).limit(1).get();
-      if (employeeQuery.docs.isNotEmpty) {
-        final role = employeeQuery.docs.first.data()['role'];
-        if (role != null && role != 'customer') {
-          setState(() => _isLoading = false);
-          if (mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(
-                content: Text('This email is registered as an Employee/Admin ($role). Please use the Employee Portal.'),
-                backgroundColor: Colors.orangeAccent,
-              ),
-            );
-          }
-          return;
+      // One server check replaces the two direct Firestore reads this screen used to make while
+      // signed out (users + customers by email). If the server cannot be reached, `checked` is
+      // false and we carry on: Firebase Auth itself still rejects a taken email / wrong password.
+      final emailStatus = await EmailCheckService.check(email);
+      if (emailStatus.isStaff) {
+        setState(() => _isLoading = false);
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text('This email is registered as an Employee/Admin (${emailStatus.role}). Please use the Employee Portal.'),
+              backgroundColor: Colors.orangeAccent,
+            ),
+          );
         }
+        return;
       }
 
       if (_isSigningUp) {
-        final query = await _firestore.collection('customers').where('email', isEqualTo: email).limit(1).get();
-        if (query.docs.isNotEmpty) {
+        if (emailStatus.exists) {
           setState(() {
             _isSigningUp = false;
             _isLoading = false;
@@ -277,6 +299,25 @@ class _AuthPageState extends State<AuthPage> {
         builder: (_) => ForgotPasswordPage(initialEmail: _emailController.text.trim()),
       ),
     );
+  }
+
+  /// Makes sure users/{uid} says role 'customer' (same rule as before: only when the role is
+  /// missing or already 'customer', so a staff role is never overwritten). Called WITHOUT
+  /// `await` from the login so the customer is not kept waiting for it.
+  Future<void> _ensureCustomerRoleRecord(String uid, String email) async {
+    try {
+      final snap = await _firestore.collection('users').doc(uid).get();
+      final role = snap.data()?['role'];
+      if (role == null || role == 'customer') {
+        await _firestore.collection('users').doc(uid).set({
+          'role': 'customer',
+          'email': email,
+          'customerId': uid,
+        }, SetOptions(merge: true));
+      }
+    } catch (e) {
+      debugPrint('Could not save the customer role record: $e');
+    }
   }
 
   Future<void> _loginWithPassword() async {
@@ -310,8 +351,11 @@ class _AuthPageState extends State<AuthPage> {
           rethrow;
         }
 
-        final query = await _firestore.collection('customers').where('email', isEqualTo: email).limit(1).get();
-        if (query.docs.isNotEmpty) {
+        // Server check (check_email_status.php) instead of reading `customers` while signed out.
+        final failedLoginStatus = await EmailCheckService.check(email);
+        if (!failedLoginStatus.checked) {
+          throw Exception('Incorrect email or password. Please try again.');
+        } else if (failedLoginStatus.exists) {
           throw Exception('Incorrect password. If this is an older account, please use "Forgot Password?" to reset it securely.');
         } else {
           throw Exception('Account not found. Please click "REGISTER HERE" to sign up.');
@@ -320,8 +364,36 @@ class _AuthPageState extends State<AuthPage> {
 
       final uid = userCredential.user!.uid;
 
-      String deviceHash = await _securityService.getDeviceHash();
-      final deviceBannedSnap = await _firestore.collection('banned_devices').doc(deviceHash).get();
+      // SPEED: these three lookups do not depend on each other, so they run AT THE SAME
+      // TIME. The login used to wait for each Firestore round-trip one after another.
+      final checks = await Future.wait<Object?>([
+        _staffRoleOf(uid, email),
+        _securityService
+            .getDeviceHash()
+            .then((hash) => _firestore.collection('banned_devices').doc(hash).get()),
+        _firestore.collection('customers').doc(uid).get(),
+      ]);
+      final staffRole = checks[0] as String?;
+      final deviceBannedSnap = checks[1] as DocumentSnapshot;
+      var customerDoc = checks[2] as DocumentSnapshot;
+
+      // Employee / admin accounts must use the Employee Portal. They are signed straight back out,
+      // NOTHING is written as a customer (no customer record, no customer profile), and it does not
+      // count as a failed login attempt.
+      if (staffRole != null) {
+        await FirebaseAuth.instance.signOut();
+        if (mounted) {
+          setState(() => _isLoading = false);
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text('This email is registered as an Employee/Admin ($staffRole). Please use the Employee Portal.'),
+              backgroundColor: Colors.orangeAccent,
+            ),
+          );
+        }
+        return;
+      }
+
       if (deviceBannedSnap.exists) {
         await FirebaseAuth.instance.signOut();
         throw Exception('This device has been banned due to suspicious activity.');
@@ -329,7 +401,6 @@ class _AuthPageState extends State<AuthPage> {
 
       await _securityService.resetAttempts();
 
-      final customerDoc = await _firestore.collection('customers').doc(uid).get();
       if (!customerDoc.exists) {
         final emailQuery = await _firestore.collection('customers').where('email', isEqualTo: email).limit(1).get();
 
@@ -349,10 +420,12 @@ class _AuthPageState extends State<AuthPage> {
             await _firestore.collection('customers').doc(oldId).delete();
           }
         }
+        // Only an old-style account that was just migrated needs the record read again.
+        customerDoc = await _firestore.collection('customers').doc(uid).get();
       }
 
-      final verificationCheckDoc = await _firestore.collection('customers').doc(uid).get();
-      final requiresVerification = verificationCheckDoc.data()?['requireEmailVerification'] == true;
+      final customerData = customerDoc.data() as Map<String, dynamic>?;
+      final requiresVerification = customerData?['requireEmailVerification'] == true;
       if (requiresVerification) {
         await userCredential.user!.reload();
         final refreshedUser = FirebaseAuth.instance.currentUser;
@@ -368,16 +441,9 @@ class _AuthPageState extends State<AuthPage> {
         }
       }
 
-      final existingUserDoc = await _firestore.collection('users').doc(uid).get();
-      final existingDocData = existingUserDoc.data();
-      final existingRole = existingDocData != null ? existingDocData['role'] : null;
-      if (existingRole == null || existingRole == 'customer') {
-        await _firestore.collection('users').doc(uid).set({
-          'role': 'customer',
-          'email': email,
-          'customerId': uid,
-        }, SetOptions(merge: true));
-      }
+      // The users/{uid} role record is housekeeping: nothing below needs its result, so it
+      // runs in the background instead of making the customer wait for it.
+      unawaited(_ensureCustomerRoleRecord(uid, email));
 
       if (mounted) {
         if (widget.returnAfterLogin) {

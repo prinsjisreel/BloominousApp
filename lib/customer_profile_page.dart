@@ -1,54 +1,13 @@
-import 'dart:math';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'inventory_data.dart';
 import 'order_tracking_page.dart';
+import 'product_catalog_page.dart';
+import 'reward_catalog.dart';
+import 'voucher.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
-
-/// One redeemable reward, built from a document in the `promos` collection.
-/// Note: it deliberately has NO promo_code field, so the code cannot be
-/// shown to customers by accident.
-class _CatalogReward {
-  final String id; // the promo document id
-  final String name;
-  final String desc;
-  final int cost;
-  final int discount;
-
-  const _CatalogReward({
-    required this.id,
-    required this.name,
-    required this.desc,
-    required this.cost,
-    required this.discount,
-  });
-}
-
-/// "20% Off Voucher": the one place this title is built, so the catalog
-/// card and the saved redemption always use identical wording.
-String _rewardTitle(int discount) => '$discount% Off Voucher';
-
-/// True when a promo's expiry_date ("yyyy-MM-dd" from the web form) is in the
-/// past. The promo stays valid through the END of its expiry day.
-/// A missing or unreadable date is treated as "not expired".
-bool _isPromoExpired(dynamic rawExpiry) {
-  if (rawExpiry is! String) return false;
-  final parsed = DateTime.tryParse(rawExpiry);
-  if (parsed == null) return false;
-  final endOfDay = DateTime(parsed.year, parsed.month, parsed.day, 23, 59, 59);
-  return DateTime.now().isAfter(endOfDay);
-}
-
-/// Random coupon code like BLOOM-K7QM-X2PD. Skips look-alike characters
-/// (0/O, 1/I) so staff can read it aloud without mistakes.
-String _generateRedemptionCode() {
-  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  final random = Random.secure();
-  final part =
-  List.generate(8, (_) => chars[random.nextInt(chars.length)]).join();
-  return 'BLOOM-${part.substring(0, 4)}-${part.substring(4)}';
-}
 
 class CustomerProfilePage extends StatefulWidget {
   final String email;
@@ -78,8 +37,8 @@ class _CustomerProfilePageState extends State<CustomerProfilePage> {
     if (mounted) setState(() => _isRecovering = true);
 
     try {
-      final doc =
-      await firestore.collection('customers').doc(widget.customerId).get();
+      // SPEED: start every lookup together instead of one after another.
+      final docFuture = firestore.collection('customers').doc(widget.customerId).get();
       bool foundSomething = false;
       int recoveredPoints = 0;
 
@@ -87,36 +46,27 @@ class _CustomerProfilePageState extends State<CustomerProfilePage> {
       final emailOriginal = widget.email.trim();
       final List<String> searchEmails = {emailLower, emailOriginal}.toList();
 
-      for (final email in searchEmails) {
-        final customerQuery = await firestore
-            .collection('customers')
-            .where('email', isEqualTo: email)
-            .get();
+      // Order: [customers for email 1, loyalty for email 1, customers for email 2, ...]
+      final lookups = await Future.wait([
+        for (final email in searchEmails) ...[
+          firestore.collection('customers').where('email', isEqualTo: email).get(),
+          firestore.collection('loyalty_points').where('email', isEqualTo: email).get(),
+        ],
+      ]);
+      final doc = await docFuture;
 
-        for (var oldDoc in customerQuery.docs) {
-          if (oldDoc.id != widget.customerId) {
-            final data = oldDoc.data();
-            recoveredPoints += (data['points'] as num? ?? 0).toInt();
-            foundSomething = true;
-            await firestore.collection('customers').doc(oldDoc.id).delete();
-          }
-        }
-
-        final loyaltyQuery = await firestore
-            .collection('loyalty_points')
-            .where('email', isEqualTo: email)
-            .get();
-
-        for (var oldDoc in loyaltyQuery.docs) {
-          if (oldDoc.id != widget.customerId) {
-            final data = oldDoc.data();
-            recoveredPoints += (data['points'] as num? ?? 0).toInt();
-            foundSomething = true;
-            await firestore
-                .collection('loyalty_points')
-                .doc(oldDoc.id)
-                .delete();
-          }
+      // Two lookups can find the same old record, so remember which ones were handled.
+      final handledCustomerIds = <String>{};
+      final handledLoyaltyIds = <String>{};
+      for (var i = 0; i < lookups.length; i++) {
+        final isCustomers = i.isEven;
+        final handled = isCustomers ? handledCustomerIds : handledLoyaltyIds;
+        final collectionName = isCustomers ? 'customers' : 'loyalty_points';
+        for (final oldDoc in lookups[i].docs) {
+          if (oldDoc.id == widget.customerId || !handled.add(oldDoc.id)) continue;
+          recoveredPoints += (oldDoc.data()['points'] as num? ?? 0).toInt();
+          foundSomething = true;
+          await firestore.collection(collectionName).doc(oldDoc.id).delete();
         }
       }
 
@@ -183,8 +133,9 @@ class _CustomerProfilePageState extends State<CustomerProfilePage> {
       body: StreamBuilder<Map<String, dynamic>?>(
         stream: InventoryData.getCustomerLoyaltyDocStream(widget.customerId),
         builder: (context, snapshot) {
-          if (snapshot.connectionState == ConnectionState.waiting ||
-              _isRecovering) {
+          // The page no longer waits for the background account sync (_isRecovering):
+          // it shows as soon as the profile arrives, and points update live when the sync finishes.
+          if (snapshot.connectionState == ConnectionState.waiting) {
             return const Center(
                 child: CircularProgressIndicator(color: Color(0xFFF4B400)));
           }
@@ -430,7 +381,7 @@ class _CustomerProfilePageState extends State<CustomerProfilePage> {
                         icon: Icons.card_giftcard_rounded,
                         label: 'Rewards Catalog',
                         value: 'Redeem your points here',
-                        onTap: () => _showRewardsCatalog(context, points),
+                        onTap: _showRewardsCatalog,
                       ),
 
                       const SizedBox(height: 48),
@@ -834,504 +785,168 @@ class _CustomerProfilePageState extends State<CustomerProfilePage> {
     );
   }
 
-  /// Turns the live `promos` documents into catalog rewards.
-  /// Keeps only promos that have a points cost and have not expired,
-  /// cheapest first. promo_code is never copied into the result.
-  List<_CatalogReward> _rewardsFromDocs(List<QueryDocumentSnapshot> docs) {
-    final rewards = <_CatalogReward>[];
+  /// Opens the shared catalog. After a redeem, remembers the voucher so the
+  /// checkout applies it, then shows the success popup.
+  Future<void> _showRewardsCatalog() async {
+    final pick =
+    await showRewardCatalog(context, customerId: widget.customerId);
+    final voucher = pick?.voucher;
+    if (voucher == null) return; // closed without redeeming
 
-    for (final doc in docs) {
-      final data = doc.data() as Map<String, dynamic>;
-      final cost = (data['points_cost'] as num? ?? 0).toInt();
-      final discount = (data['discount_percentage'] as num? ?? 0).toInt();
-
-      if (cost <= 0 || discount <= 0) continue; // not meant for the catalog
-      if (_isPromoExpired(data['expiry_date'])) continue; // already expired
-
-      final expiry = data['expiry_date'];
-      rewards.add(_CatalogReward(
-        id: doc.id,
-        name: _rewardTitle(discount),
-        desc: expiry is String && expiry.isNotEmpty
-            ? 'Get $discount% off your next bouquet purchase. Valid until $expiry.'
-            : 'Get $discount% off your next bouquet purchase.',
-        cost: cost,
-        discount: discount,
-      ));
-    }
-
-    rewards.sort((a, b) => a.cost.compareTo(b.cost));
-    return rewards;
-  }
-
-  /// Spends points and creates the coupon in ONE all-or-nothing transaction.
-  /// Returns the coupon code on success. Throws an Exception with a
-  /// customer-friendly message on failure.
-  Future<String> _redeemPromo(String promoId) async {
-    final db = FirebaseFirestore.instance;
-    final customerRef = db.collection('customers').doc(widget.customerId);
-    final promoRef = db.collection('promos').doc(promoId);
-
-    // The coupon code doubles as the redemption document id (see rules #32).
-    final code = _generateRedemptionCode();
-    final redemptionRef = db.collection('redemptions').doc(code);
-
-    await db.runTransaction((tx) async {
-      // 1. Read the current truth INSIDE the transaction.
-      final customerSnap = await tx.get(customerRef);
-      final promoSnap = await tx.get(promoRef);
-
-      if (!customerSnap.exists) {
-        throw Exception('Your account could not be found. Please try again.');
-      }
-      if (!promoSnap.exists) {
-        throw Exception('This reward is no longer available.');
-      }
-
-      final promo = promoSnap.data() as Map<String, dynamic>;
-      final cost = (promo['points_cost'] as num? ?? 0).toInt();
-      final discount = (promo['discount_percentage'] as num? ?? 0).toInt();
-
-      if (cost <= 0 || discount <= 0) {
-        throw Exception('This reward is no longer available.');
-      }
-      if (_isPromoExpired(promo['expiry_date'])) {
-        throw Exception('This reward has expired.');
-      }
-
-      final points = ((customerSnap.data() as Map<String, dynamic>)['points']
-      as num? ??
-          0)
-          .toInt();
-      if (points < cost) {
-        throw Exception(
-            'Not enough points. You need $cost but have $points.');
-      }
-
-      // 2. Take the points...
-      tx.update(customerRef, {'points': points - cost});
-
-      // 3. ...and save the coupon. Both writes succeed together or not at all.
-      tx.set(redemptionRef, {
-        'customerId': widget.customerId,
-        'promoId': promoId,
-        'rewardName': _rewardTitle(discount),
-        'costPoints': cost,
-        'discountPercentage': discount,
-        'code': code,
-        'status': 'active',
-        'redeemedAt': FieldValue.serverTimestamp(),
-        if (promo['expiry_date'] is String)
-          'validUntil': promo['expiry_date'],
-      });
-    });
-
-    return code;
-  }
-
-  void _showRewardsCatalog(BuildContext pageContext, int currentPoints) {
-    // Which reward is being redeemed right now (null = nothing in progress).
-    // Lives outside the builder so it survives rebuilds of the sheet.
-    String? redeemingId;
-    // Last redeem error, shown inside the sheet (a SnackBar would hide behind it).
-    String? errorMessage;
-
-    showModalBottomSheet(
-      context: pageContext,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
-      builder: (sheetContext) {
-        return StatefulBuilder(
-          builder: (sheetContext, setModalState) {
-            final isDark = Theme.of(sheetContext).brightness == Brightness.dark;
-
-            // Runs when the customer taps REDEEM on a card.
-            Future<void> onRedeem(_CatalogReward reward) async {
-              // Spending points can't be undone, so confirm first.
-              final confirmed = await showDialog<bool>(
-                context: sheetContext,
-                builder: (dialogContext) => AlertDialog(
-                  shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(20)),
-                  title: const Text('Confirm Redemption'),
-                  content: Text(
-                      'Spend ${reward.cost} points on "${reward.name}"?'),
-                  actions: [
-                    TextButton(
-                      onPressed: () => Navigator.pop(dialogContext, false),
-                      child: const Text('CANCEL'),
-                    ),
-                    ElevatedButton(
-                      onPressed: () => Navigator.pop(dialogContext, true),
-                      style: ElevatedButton.styleFrom(
-                          backgroundColor: const Color(0xFFF59E0B)),
-                      child: const Text('REDEEM',
-                          style: TextStyle(color: Colors.white)),
-                    ),
-                  ],
-                ),
-              );
-              if (confirmed != true) return;
-              if (!sheetContext.mounted) return;
-
-              setModalState(() {
-                redeemingId = reward.id;
-                errorMessage = null;
-              });
-
-              try {
-                final code = await _redeemPromo(reward.id);
-
-                // Success: close the sheet, then show the coupon from the
-                // PAGE's context (the sheet's context is gone after the pop).
-                if (sheetContext.mounted) Navigator.pop(sheetContext);
-                if (mounted) {
-                  _showRedemptionSuccessDialog(pageContext, reward.name, code);
-                }
-              } catch (e) {
-                debugPrint('Redeem failed: $e');
-                if (sheetContext.mounted) {
-                  setModalState(() {
-                    redeemingId = null;
-                    errorMessage =
-                        e.toString().replaceFirst('Exception: ', '');
-                  });
-                }
-              }
-            }
-
-            return Container(
-              height: MediaQuery.of(sheetContext).size.height * 0.75,
-              decoration: BoxDecoration(
-                color: isDark ? const Color(0xFF1E1E1E) : Colors.white,
-                borderRadius:
-                const BorderRadius.vertical(top: Radius.circular(28)),
-              ),
-              padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 20),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Center(
-                    child: Container(
-                      width: 40,
-                      height: 4,
-                      decoration: BoxDecoration(
-                        color: Colors.grey[400],
-                        borderRadius: BorderRadius.circular(2),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 20),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      Text(
-                        'REWARDS CATALOG',
-                        style: GoogleFonts.inter(
-                          fontSize: 18,
-                          fontWeight: FontWeight.w900,
-                          letterSpacing: 1.0,
-                          color: const Color(0xFFF59E0B),
-                        ),
-                      ),
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 12, vertical: 6),
-                        decoration: BoxDecoration(
-                          color: const Color(0xFFF59E0B).withOpacity(0.1),
-                          borderRadius: BorderRadius.circular(20),
-                        ),
-                        child: Text(
-                          '$currentPoints Points',
-                          style: const TextStyle(
-                            color: Color(0xFFF59E0B),
-                            fontWeight: FontWeight.bold,
-                            fontSize: 13,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 8),
-                  const Text(
-                    'Redeem your accumulated Bloom Points for discount vouchers on your next bouquet.',
-                    style: TextStyle(color: Colors.grey, fontSize: 13),
-                  ),
-                  const SizedBox(height: 16),
-
-                  // Red message box when a redemption fails
-                  if (errorMessage != null)
-                    Container(
-                      width: double.infinity,
-                      margin: const EdgeInsets.only(bottom: 12),
-                      padding: const EdgeInsets.all(12),
-                      decoration: BoxDecoration(
-                        color: Colors.redAccent.withOpacity(0.1),
-                        borderRadius: BorderRadius.circular(12),
-                        border:
-                        Border.all(color: Colors.redAccent.withOpacity(0.3)),
-                      ),
-                      child: Text(
-                        errorMessage!,
-                        style: const TextStyle(
-                            color: Colors.redAccent,
-                            fontSize: 12,
-                            fontWeight: FontWeight.w600),
-                      ),
-                    ),
-
-                  Expanded(
-                    // Live list: when staff add, edit, or delete a promo on
-                    // the web, this list updates by itself.
-                    child: StreamBuilder<QuerySnapshot>(
-                      stream: FirebaseFirestore.instance
-                          .collection('promos')
-                          .where('points_cost', isGreaterThan: 0)
-                          .snapshots(),
-                      builder: (context, snapshot) {
-                        if (snapshot.connectionState ==
-                            ConnectionState.waiting &&
-                            !snapshot.hasData) {
-                          return const Center(
-                              child: CircularProgressIndicator(
-                                  color: Color(0xFFF59E0B)));
-                        }
-                        if (snapshot.hasError) {
-                          return Center(
-                            child: Text(
-                              'Could not load rewards.\n${snapshot.error}',
-                              textAlign: TextAlign.center,
-                              style: const TextStyle(
-                                  color: Colors.grey, fontSize: 12),
-                            ),
-                          );
-                        }
-
-                        final rewards =
-                        _rewardsFromDocs(snapshot.data?.docs ?? []);
-
-                        if (rewards.isEmpty) {
-                          return const Center(
-                            child: Text(
-                              'No rewards available right now.\nCheck back soon!',
-                              textAlign: TextAlign.center,
-                              style: TextStyle(color: Colors.grey),
-                            ),
-                          );
-                        }
-
-                        return ListView.builder(
-                          itemCount: rewards.length,
-                          itemBuilder: (context, index) {
-                            final reward = rewards[index];
-                            final canRedeem = currentPoints >= reward.cost;
-                            final isBusy = redeemingId == reward.id;
-
-                            return Card(
-                              margin: const EdgeInsets.only(bottom: 12),
-                              elevation: 0,
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(16),
-                                side: BorderSide(
-                                  color: isDark
-                                      ? Colors.grey[800]!
-                                      : Colors.grey[200]!,
-                                  width: 1,
-                                ),
-                              ),
-                              color: isDark
-                                  ? const Color(0xFF2A2A2A)
-                                  : Colors.grey[50]!,
-                              child: Padding(
-                                padding: const EdgeInsets.all(16.0),
-                                child: Row(
-                                  children: [
-                                    Container(
-                                      padding: const EdgeInsets.all(12),
-                                      decoration: BoxDecoration(
-                                        color: canRedeem
-                                            ? const Color(0xFFF59E0B)
-                                            .withOpacity(0.1)
-                                            : Colors.grey.withOpacity(0.1),
-                                        shape: BoxShape.circle,
-                                      ),
-                                      child: Icon(Icons.local_activity_outlined,
-                                          color: canRedeem
-                                              ? const Color(0xFFF59E0B)
-                                              : Colors.grey,
-                                          size: 24),
-                                    ),
-                                    const SizedBox(width: 16),
-                                    Expanded(
-                                      child: Column(
-                                        crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                        children: [
-                                          Text(
-                                            reward.name,
-                                            style: TextStyle(
-                                              fontWeight: FontWeight.bold,
-                                              fontSize: 14,
-                                              color: isDark
-                                                  ? Colors.white
-                                                  : Colors.black87,
-                                            ),
-                                          ),
-                                          const SizedBox(height: 4),
-                                          Text(
-                                            reward.desc,
-                                            style: TextStyle(
-                                                fontSize: 11,
-                                                color: Colors.grey[600]),
-                                          ),
-                                          const SizedBox(height: 8),
-                                          Text(
-                                            '${reward.cost} Points Required',
-                                            style: TextStyle(
-                                              fontSize: 12,
-                                              color: canRedeem
-                                                  ? const Color(0xFF7B79F2)
-                                                  : Colors.grey,
-                                              fontWeight: FontWeight.w700,
-                                            ),
-                                          ),
-                                        ],
-                                      ),
-                                    ),
-                                    const SizedBox(width: 12),
-                                    ElevatedButton(
-                                      // Disabled when too expensive OR while
-                                      // any redemption is already running.
-                                      onPressed:
-                                      (!canRedeem || redeemingId != null)
-                                          ? null
-                                          : () => onRedeem(reward),
-                                      style: ElevatedButton.styleFrom(
-                                        backgroundColor:
-                                        const Color(0xFFF59E0B),
-                                        disabledBackgroundColor:
-                                        Colors.grey[300],
-                                        padding: const EdgeInsets.symmetric(
-                                            horizontal: 16, vertical: 8),
-                                        shape: RoundedRectangleBorder(
-                                            borderRadius:
-                                            BorderRadius.circular(12)),
-                                        elevation: 0,
-                                      ),
-                                      child: isBusy
-                                          ? const SizedBox(
-                                          width: 14,
-                                          height: 14,
-                                          child: CircularProgressIndicator(
-                                              strokeWidth: 2,
-                                              color: Colors.white))
-                                          : Text(
-                                        'REDEEM',
-                                        style: TextStyle(
-                                          color: canRedeem
-                                              ? Colors.white
-                                              : Colors.grey[600],
-                                          fontSize: 11,
-                                          fontWeight: FontWeight.bold,
-                                        ),
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            );
-                          },
-                        );
-                      },
-                    ),
-                  ),
-                ],
-              ),
-            );
-          },
-        );
-      },
-    );
+    Voucher.pendingCode = voucher.code;
+    if (!mounted) return;
+    _showRedemptionSuccessDialog(context, pick!.name, voucher.code);
   }
 
   void _showRedemptionSuccessDialog(
       BuildContext context, String rewardName, String couponCode) {
+    bool copied = false; // turns the hint into "COPIED" after a tap
+
     showDialog(
       context: context,
+      // Only the button closes it, so the customer is always taken to shop.
+      barrierDismissible: false,
       builder: (context) {
-        return AlertDialog(
-          shape:
-          RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-          title: const Row(
-            children: [
-              Icon(Icons.check_circle_outline, color: Colors.green, size: 28),
-              SizedBox(width: 10),
-              Text('Redemption Successful!'),
-            ],
-          ),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text(
-                'You have successfully redeemed:',
-                style: TextStyle(color: Colors.grey[600], fontSize: 13),
-              ),
-              const SizedBox(height: 8),
-              Text(
-                rewardName,
-                style:
-                const TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
-                textAlign: TextAlign.center,
-              ),
-              const SizedBox(height: 20),
-              Container(
-                padding: const EdgeInsets.all(16),
-                decoration: BoxDecoration(
-                  color: Colors.grey[100],
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: Colors.grey[300]!),
-                ),
-                child: Column(
-                  children: [
-                    const Text(
-                      'YOUR REWARD COUPON CODE',
+        // Every color comes from the active theme, so light mode, dark mode
+        // and "follow the phone" all look right.
+        final scheme = Theme.of(context).colorScheme;
+        final isDark = Theme.of(context).brightness == Brightness.dark;
+        // Bright amber reads well on dark; light mode needs a deeper amber.
+        final accent = isDark ? scheme.primary : const Color(0xFFB45309);
+
+        return StatefulBuilder(
+          builder: (context, setDialogState) {
+            return AlertDialog(
+              backgroundColor: isDark ? const Color(0xFF1E1E1E) : Colors.white,
+              surfaceTintColor: Colors.transparent,
+              // Small phones / large font sizes scroll instead of overflowing.
+              scrollable: true,
+              insetPadding:
+              const EdgeInsets.symmetric(horizontal: 24, vertical: 24),
+              shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(20)),
+              title: Row(
+                children: [
+                  const Icon(Icons.check_circle_outline,
+                      color: Colors.green, size: 28),
+                  const SizedBox(width: 10),
+                  // Expanded = "use only the space that is left, then wrap".
+                  Expanded(
+                    child: Text(
+                      'Redemption Successful!',
                       style: TextStyle(
-                          fontSize: 10,
+                          fontSize: 18,
                           fontWeight: FontWeight.bold,
-                          color: Colors.grey),
+                          color: scheme.onSurface),
                     ),
-                    const SizedBox(height: 8),
-                    SelectableText(
-                      couponCode,
-                      style: const TextStyle(
-                          fontSize: 20,
-                          fontWeight: FontWeight.bold,
-                          color: Color(0xFF7B79F2),
-                          letterSpacing: 1.2,
-                          fontFamily: 'JetBrains Mono'),
+                  ),
+                ],
+              ),
+              content: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(
+                    'You have successfully redeemed:',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                        color: scheme.onSurface.withOpacity(0.65),
+                        fontSize: 13),
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    rewardName,
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                        fontWeight: FontWeight.bold,
+                        fontSize: 16,
+                        color: scheme.onSurface),
+                  ),
+                  const SizedBox(height: 20),
+                  // The coupon box. Tapping it copies the code.
+                  InkWell(
+                    borderRadius: BorderRadius.circular(12),
+                    onTap: () async {
+                      await Clipboard.setData(ClipboardData(text: couponCode));
+                      if (context.mounted) {
+                        setDialogState(() => copied = true);
+                      }
+                    },
+                    child: Container(
+                      padding: const EdgeInsets.all(16),
+                      decoration: BoxDecoration(
+                        color: scheme.primary.withOpacity(isDark ? 0.12 : 0.08),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(
+                            color: scheme.primary.withOpacity(0.35)),
+                      ),
+                      child: Column(
+                        children: [
+                          Text(
+                            'YOUR REWARD COUPON CODE',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                                fontSize: 10,
+                                fontWeight: FontWeight.bold,
+                                color: scheme.onSurface.withOpacity(0.6)),
+                          ),
+                          const SizedBox(height: 8),
+                          // Shrinks the code to fit, so it stays on ONE line.
+                          FittedBox(
+                            fit: BoxFit.scaleDown,
+                            child: Text(
+                              couponCode,
+                              maxLines: 1,
+                              style: TextStyle(
+                                  fontSize: 20,
+                                  fontWeight: FontWeight.bold,
+                                  color: accent,
+                                  letterSpacing: 1.2,
+                                  fontFamily: 'JetBrains Mono'),
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          Text(
+                            copied ? 'COPIED' : 'Tap to copy',
+                            style: TextStyle(fontSize: 11, color: accent),
+                          ),
+                        ],
+                      ),
                     ),
-                  ],
+                  ),
+                  const SizedBox(height: 16),
+                  Text(
+                    'Your discount will be applied automatically when you check out.',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                        color: scheme.onSurface.withOpacity(0.6), fontSize: 11),
+                  ),
+                ],
+              ),
+              actions: [
+                ElevatedButton(
+                  onPressed: () {
+                    Navigator.pop(context); // close the popup
+                    if (!mounted) return;
+                    // Swap the Profile page for the Product Catalog.
+                    Navigator.pushReplacement(
+                      this.context,
+                      MaterialPageRoute(
+                          builder: (_) => const ProductCatalogPage()),
+                    );
+                  },
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: scheme.primary,
+                    foregroundColor: const Color(0xFF121212),
+                    shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(12)),
+                  ),
+                  child: const Text('SHOP NOW',
+                      style: TextStyle(fontWeight: FontWeight.bold)),
                 ),
-              ),
-              const SizedBox(height: 16),
-              const Text(
-                'Screenshot or copy this code, then present it at the florist counter to claim your reward.',
-                style: TextStyle(color: Colors.grey, fontSize: 11),
-                textAlign: TextAlign.center,
-              ),
-            ],
-          ),
-          actions: [
-            ElevatedButton(
-              onPressed: () => Navigator.pop(context),
-              style: ElevatedButton.styleFrom(
-                backgroundColor: const Color(0xFFF59E0B),
-                shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(12)),
-              ),
-              child: const Text('DONE', style: TextStyle(color: Colors.white)),
-            ),
-          ],
+              ],
+            );
+          },
         );
       },
     );

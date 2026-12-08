@@ -175,10 +175,20 @@ class OrderSubmissionService {
     // delivery radius.
     double? destinationLat,
     double? destinationLng,
+    // Where the PHONE really is (GPS), when known. The server compares it with the
+    // destination to spot "far from the address, not a gift". null = unknown.
+    double? deviceLat,
+    double? deviceLng,
     bool otpVerified = false,
     String? notes,
     // null = "as soon as possible" (what older app versions always meant).
     DeliverySchedule? deliverySchedule,
+    // The AR builder's bouquet: {name, imageUrl, wrapper}. Only those text
+    // fields are sent; the flowers inside come from `items` (server-priced).
+    Map<String, dynamic>? bouquet,
+    // The ONE reward voucher used on this order. Only the code is sent: the
+    // server must look up the percentage itself and do the math.
+    String? voucherCode,
   }) async {
     final user = FirebaseAuth.instance.currentUser;
     if (user == null) {
@@ -231,11 +241,20 @@ class OrderSubmissionService {
         if (customerLng != null) 'customerLng': customerLng,
         if (destinationLat != null) 'destinationLat': destinationLat,
         if (destinationLng != null) 'destinationLng': destinationLng,
+        if (deviceLat != null) 'deviceLat': deviceLat,
+        if (deviceLng != null) 'deviceLng': deviceLng,
         if (trimmedNotes.isNotEmpty) 'notes': trimmedNotes,
         // Same JSON shape the website sends: {mode, date, slot}. The server
         // re-checks the 3-hour lead and 30-day limit and answers
         // INVALID_SCHEDULE if the choice does not hold up.
         if (deliverySchedule != null) 'deliverySchedule': deliverySchedule.toPayload(),
+        if (bouquet != null)
+          'bouquet': {
+            'name': bouquet['name']?.toString() ?? 'Custom AR Bouquet',
+            if (bouquet['imageUrl'] is String) 'imageUrl': bouquet['imageUrl'],
+            'wrapper': bouquet['wrapper']?.toString() ?? '',
+          },
+        if (voucherCode != null) 'voucherCode': voucherCode,
         'otpVerified': otpVerified,
         if (deviceHash != null) 'deviceHash': deviceHash,
       });
@@ -253,13 +272,13 @@ class OrderSubmissionService {
     try {
       response = await http
           .post(
-            Uri.parse(_endpoint),
-            headers: {
-              'Content-Type': 'application/json',
-              'Authorization': 'Bearer $idToken',
-            },
-            body: body,
-          )
+        Uri.parse(_endpoint),
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': 'Bearer $idToken',
+        },
+        body: body,
+      )
           .timeout(_requestTimeout);
     } on TimeoutException {
       timedOut = true;

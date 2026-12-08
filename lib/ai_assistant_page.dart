@@ -915,12 +915,14 @@ class _AIAssistantPageState extends State<AIAssistantPage>
       String? checkoutSessionId;
       if (isEWallet) {
         setState(() => _isProcessingPayment = true);
-        final result = await PaymentService.createCheckoutSessionDetailed(
-          amount: depositAmount,
-          description: 'Deposit (50%) - $fullName ($eventDateStr)',
-          customerEmail: email,
+        // The SERVER works out the deposit (50% of the budget) and talks to
+        // PayMongo; the phone only says which wallet and what the budget is.
+        final result = await PaymentService.startReservationPayment(
+          paymentMethod: _selectedPaymentMethod, // 'gcash' | 'maya'
+          budget: budgetValue,
           customerName: fullName,
-          restrictToPaymentMethod: _paymongoMethodId,
+          customerEmail: email,
+          eventDate: eventDateStr,
         );
         checkoutUrl = result['checkoutUrl'];
         checkoutSessionId = result['sessionId'];
@@ -993,9 +995,12 @@ class _AIAssistantPageState extends State<AIAssistantPage>
           _isSubmittingReservation = false;
           _isProcessingPayment = false;
         });
+        // PaymentSessionException already carries a clean customer-facing
+        // message; anything else (Firestore, Storage...) falls back to e.
+        final reason = e is PaymentSessionException ? e.message : e.toString();
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text('Failed to submit reservation: $e'),
+            content: Text('Failed to submit reservation: $reason'),
             backgroundColor: const Color(0xFFDC3545),
           ),
         );

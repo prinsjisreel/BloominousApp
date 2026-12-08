@@ -1,9 +1,11 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 
 import 'app_sidebar.dart';
 import 'inventory_data.dart';
+import 'delivery_service.dart'; // the `deliveries` collection
 
 /// BLOOMINOUS - Delivery Status Monitoring (mobile twin of web delivery_status.php)
 ///
@@ -24,6 +26,11 @@ class _DeliveryStatusPageState extends State<DeliveryStatusPage> {
   // Created ONCE in initState so screen rebuilds don't open new Firestore listeners.
   late final Stream<QuerySnapshot<Map<String, dynamic>>> _ordersStream;
   late final String _branchId;
+
+  // Delivery records by order id (collection `deliveries`): proof photo, rider,
+  // who received it. Orders without a record keep showing their own fields.
+  Map<String, Map<String, dynamic>> _deliveries = {};
+  StreamSubscription<Map<String, Map<String, dynamic>>>? _deliverySub;
 
   // Brand colors for the status badges (same meaning as web's badge classes).
   static const Color _pendingColor = Color(0xFFFFBB55);   // .badge-pending
@@ -48,6 +55,16 @@ class _DeliveryStatusPageState extends State<DeliveryStatusPage> {
         .collection('orders')
         .where('branchId', isEqualTo: _branchId)
         .snapshots();
+
+    _deliverySub = DeliveryService.streamById(branchId: _branchId).listen((m) {
+      if (mounted) setState(() => _deliveries = m);
+    });
+  }
+
+  @override
+  void dispose() {
+    _deliverySub?.cancel();
+    super.dispose();
   }
 
   // ─────────────────────────── Helpers ───────────────────────────
@@ -202,7 +219,8 @@ class _DeliveryStatusPageState extends State<DeliveryStatusPage> {
       bool isDark,
       Color textColor,
       ) {
-    final data = doc.data();
+    // The order, with its delivery record laid over it.
+    final data = DeliveryService.overlay(doc.data(), _deliveries[doc.id]);
     final displayStatus = _displayStatus(data['status']);
     final statusColor = _statusColor(displayStatus);
 

@@ -1,4 +1,7 @@
+import 'dart:async';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
 import 'package:google_fonts/google_fonts.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:webview_flutter/webview_flutter.dart';
@@ -105,12 +108,29 @@ class _PaymentCheckoutPageState extends State<PaymentCheckoutPage> {
       // could contain the letters "fail" by pure chance.
       final path = uri.path.toLowerCase();
       final cancelled = path.contains('cancel') || path.contains('fail');
+      if (!cancelled) {
+        // This WebView never loads the success page itself, so ask the server to
+        // check the payment with PayMongo right now (it marks the order Paid). Without
+        // this, the order only turns Paid if PayMongo's webhook reaches the server.
+        await _confirmPaymentWithServer(uri);
+      }
       _finish(cancelled ? PaymentCheckoutResult.cancelled : PaymentCheckoutResult.success);
       return NavigationDecision.prevent;
     }
 
     // 5) Everything else (PayMongo, GCash/Maya web login) loads normally.
     return NavigationDecision.navigate;
+  }
+
+  /// Opens the shop's payment-return address in the background (no login needed) so
+  /// the server verifies the payment with PayMongo. Errors are ignored: the caller
+  /// re-checks the real status in Firestore anyway.
+  Future<void> _confirmPaymentWithServer(Uri returnUri) async {
+    try {
+      await http.get(returnUri).timeout(const Duration(seconds: 15));
+    } catch (e) {
+      debugPrint('PaymentCheckoutPage: server payment check failed: $e');
+    }
   }
 
   void _finish(PaymentCheckoutResult result) {

@@ -6,8 +6,6 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:barcode_widget/barcode_widget.dart' as qr;
 import 'sound_helper.dart';
 import 'app_sidebar.dart';
-import 'proof_of_order_camera_page.dart';
-import 'image_upload_service.dart'; // <-- IMPORTED THIS
 
 class POSScannerPage extends StatefulWidget {
   final String role;
@@ -602,8 +600,8 @@ class _POSScannerPageState extends State<POSScannerPage> {
                       Expanded(
                         child: ElevatedButton.icon(
                           onPressed: _processTransaction,
-                          icon: const Icon(Icons.photo_camera_rounded),
-                          label: const Text('CONFIRM & TAKE PROOF PHOTO',
+                          icon: const Icon(Icons.check_circle_rounded),
+                          label: const Text('PLACE ORDER',
                               style: TextStyle(
                                   fontWeight: FontWeight.bold,
                                   letterSpacing: 1)),
@@ -658,57 +656,6 @@ class _POSScannerPageState extends State<POSScannerPage> {
     );
   }
 
-  Future<ProofOfOrderPhoto?> _captureProofOfOrder(String orderId, String staffLabel) async {
-    try {
-      await cameraController.stop();
-    } catch (e) {
-      debugPrint('Could not pause barcode scanner: $e');
-    }
-
-    ProofOfOrderPhoto? proof;
-    try {
-      if (!mounted) return null;
-      proof = await Navigator.push<ProofOfOrderPhoto>(
-        context,
-        MaterialPageRoute(
-          fullscreenDialog: true,
-          builder: (_) => ProofOfOrderCameraPage(orderId: orderId, staffLabel: staffLabel),
-        ),
-      );
-    } finally {
-      try {
-        if (mounted) await cameraController.start();
-      } catch (e) {
-        debugPrint('Could not restart barcode scanner: $e');
-      }
-    }
-    return proof;
-  }
-
-  // --- THIS FUNCTION WAS UPDATED TO USE CLOUDINARY FALLBACK ---
-  Future<Map<String, String>> _uploadProofPhoto({
-    required ProofOfOrderPhoto proof,
-    required String orderId,
-    required String branchId,
-    required String staffLabel,
-  }) async {
-    final storagePath = 'pos_proof/$branchId/$orderId.jpg';
-
-    // Call our new service. It tries Firebase Storage, then falls back to Cloudinary.
-    final result = await ImageUploadService.uploadBytes(
-      bytes: proof.bytes,
-      storagePath: storagePath,
-      cloudinaryFolder: 'bloom/pos_proof/$branchId',
-    );
-
-    final map = <String, String>{'url': result.url};
-    if (result.firebasePath != null) {
-      map['path'] = result.firebasePath!;
-    }
-    map['provider'] = result.isCloudinary ? 'cloudinary' : 'firebase_storage';
-    return map;
-  }
-
   Future<void> _processTransaction() async {
     if (_isProcessing) return;
 
@@ -718,18 +665,9 @@ class _POSScannerPageState extends State<POSScannerPage> {
     final orderId = "POS-${DateTime.now().millisecondsSinceEpoch}";
     final employee = FirebaseAuth.instance.currentUser;
     final staffLabel = employee?.email ?? 'Staff';
-    final branchId = InventoryData.selectedBranchId ?? 'main_branch';
 
-    final proof = await _captureProofOfOrder(orderId, staffLabel);
-    if (!mounted) return;
-
-    if (proof == null) {
-      setState(() => _isProcessing = false);
-      _showStatusMessage(
-          'Sale not completed — a proof-of-order photo is required.',
-          isError: true);
-      return;
-    }
+    // The proof-of-order photo is NOT taken here any more. It is taken on the Orders page,
+    // right before the employee presses Confirm (Prepared -> Confirmed).
 
     showDialog(
       context: context,
@@ -739,36 +677,36 @@ class _POSScannerPageState extends State<POSScannerPage> {
     );
 
     try {
-      // STEP 2: upload the photo (Firebase Storage first, Cloudinary fallback).
-      final uploaded = await _uploadProofPhoto(
-        proof: proof,
-        orderId: orderId,
-        branchId: branchId,
-        staffLabel: staffLabel,
-      );
-
       for (var item in _checkoutItems) {
         await InventoryData.decrementStock(item['id'], item['quantity']);
       }
 
       await FirebaseFirestore.instance.collection('orders').doc(orderId).set({
         'orderId': orderId,
-        'items': _checkoutItems,
+        // The web reads items[].qty, this scanner uses items[].quantity: save both
+        // so the website shows the right numbers ("Alstroemeria (2)", not "(undefined)").
+        'items': [
+          for (final item in _checkoutItems) {...item, 'qty': item['quantity']},
+        ],
         'totalAmount': _totalPrice,
+        // Same total under the names the website reads (total_amount / total_price).
+        'total_amount': _totalPrice,
+        'total_price': _totalPrice,
         'paymentMethod': _paymentMethod,
+        'payment_method': _paymentMethod,
         'timestamp': FieldValue.serverTimestamp(),
         'createdAt': FieldValue.serverTimestamp(),
-        'status': 'completed',
-        'type': 'pos',
+        // A walk-in order starts at PENDING and is moved along on the Orders page
+        // (Pending > Processing > Prepared > Confirmed). It is NOT confirmed automatically.
+        'status': 'pending',
+        'paymentStatus': 'Pending', // becomes 'Paid' when the order is Confirmed
+        'locked': false,
+        // MUST be uppercase 'POS': the website tells walk-in from online orders by this exact value.
+        'type': 'POS',
+        'orderType': 'walkin',
         'processedBy': staffLabel,
         'customerId': _selectedCustomerId,
         'branchId': InventoryData.selectedBranchId,
-        'proofPhotoUrl': uploaded['url'],
-        'proofPhotoPath': uploaded['path'],
-        'proofProvider': uploaded['provider'],
-        'proofCapturedAt': Timestamp.fromDate(proof.capturedAt),
-        'proofUploadedAt': FieldValue.serverTimestamp(),
-        'proofCapturedBy': staffLabel,
       });
 
       if (_selectedCustomerId != null) {
@@ -830,10 +768,12 @@ class _POSScannerPageState extends State<POSScannerPage> {
             const Icon(Icons.check_circle_rounded,
                 color: Colors.green, size: 80),
             const SizedBox(height: 20),
-            const Text('Payment Successful',
+            const Text('Order Placed',
                 style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold)),
             const SizedBox(height: 8),
-            const Text('Proof of order photo saved.',
+            const Text(
+                'It is now Pending in Orders. Take the proof-of-order photo there before confirming it.',
+                textAlign: TextAlign.center,
                 style: TextStyle(fontSize: 13, color: Colors.grey)),
             const SizedBox(height: 24),
             ElevatedButton(

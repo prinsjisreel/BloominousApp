@@ -9,7 +9,10 @@ import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:http/http.dart' as http;
 import 'dart:convert';
+import 'branch_locator.dart'; // real branch positions (see the file)
+import 'delivery_coverage.dart'; // which places are inside the delivery area
 import 'inventory_data.dart';
+import 'cart_data.dart';
 import 'payment_service.dart';
 import 'payment_checkout_page.dart';
 import 'order_success_page.dart';
@@ -17,10 +20,14 @@ import 'google_maps_service.dart';
 import 'order_submission_service.dart';
 import 'psgc_service.dart';
 import 'delivery_schedule.dart';
+import 'ar_labor.dart'; // ArLabor.watch(): live stream of settings/labor_config
+import 'delivery_fee.dart'; // the owner's delivery fee rule (per km / min / max)
 import 'delivery_schedule_section.dart';
 import 'saved_address_service.dart';
 import 'saved_addresses_sheet.dart';
 import 'restriction_appeal_card.dart';
+import 'voucher.dart';
+import 'reward_catalog.dart';
 
 const Map<String, String> postalCodes = {
   "Meycauayan": "3020",
@@ -74,11 +81,17 @@ class DeliveryDetailsPage extends StatefulWidget {
   final double cartTotal;
   final String occasion;
 
+  // Set by the AR builder: {name, imageUrl, wrapper}. The order is then saved as
+  // ONE custom bouquet (with its photo) instead of loose flowers. Null for every
+  // other order.
+  final Map<String, dynamic>? bouquet;
+
   const DeliveryDetailsPage({
     super.key,
     required this.cartItems,
     required this.cartTotal,
     required this.occasion,
+    this.bouquet,
   });
 
   @override
@@ -94,12 +107,22 @@ class _DeliveryDetailsPageState extends State<DeliveryDetailsPage> {
   final OrderSubmissionService _orderSubmissionService = OrderSubmissionService();
 
   final streetController = TextEditingController();
-  final postalCodeController = TextEditingController();
 
   List<PsgcItem> _regions = [];
   List<PsgcItem> _provinces = [];
   List<PsgcItem> _cities = [];
   List<PsgcItem> _barangays = [];
+
+  // Delivery area (branch circles). null until loaded = nothing is hidden yet.
+  DeliveryCoverage? _coverage;
+  // Regions that have at least one covered province (null = not worked out yet).
+  Set<String>? _allowedRegionCodes;
+  bool _regionFilterBusy = false;
+  // True when the street search found places, but all were outside the area.
+  bool _streetOutOfArea = false;
+
+  // Google map tiles for the route map (null = not ready / no key: OpenStreetMap is used).
+  String? _googleTileUrl;
 
   bool _isMetroManilaSelected = false;
   bool _isLoadingRegions = false;
@@ -122,6 +145,11 @@ class _DeliveryDetailsPageState extends State<DeliveryDetailsPage> {
 
   double subtotal = 0.0;
   double deliveryFee = 0.0;
+
+  // --- Reward voucher (one per order) ---
+  Voucher? _selectedVoucher; // null = no voucher on this order
+  String? _voucherNote; // why a redeemed voucher was not applied
+  StreamSubscription<List<Voucher>>? _voucherSub;
   double distanceKm = 0.0;
   String nearestBranchName = "";
   // True when NO branch's delivery radius covers the chosen address.
@@ -135,6 +163,8 @@ class _DeliveryDetailsPageState extends State<DeliveryDetailsPage> {
   double? _customerLng;
   double? _branchLat;
   double? _branchLng;
+  // Delivery radius (km) of the branch that will deliver; shown on the map.
+  double? _branchRadiusKm;
 
   double? _recipientLat;
   double? _recipientLng;
@@ -146,6 +176,7 @@ class _DeliveryDetailsPageState extends State<DeliveryDetailsPage> {
   // --- Delivery date & time (same rules as web checkout.php) ---
   // false = "As soon as possible" (the default, and what older orders meant).
   bool _scheduleEnabled = false;
+  String? _asapTime; // ASAP only: REQUIRED "deliver by" time today, 'HH:mm'
   DateTime? _scheduleDate;
   DeliverySlot? _scheduleSlot;
 
@@ -159,6 +190,8 @@ class _DeliveryDetailsPageState extends State<DeliveryDetailsPage> {
   // While we fill the street box from code (not by typing), the street
   // search must stay quiet, or a suggestion list would pop open by itself.
   bool _suppressStreetSearch = false;
+  // Bumped on every new search / suggestion tap; an older search that finishes late is ignored.
+  int _streetSearchId = 0;
 
   // --- Account-restriction state ---
   // The server (submit_order.php) refuses an order in these situations, all
@@ -178,7 +211,10 @@ class _DeliveryDetailsPageState extends State<DeliveryDetailsPage> {
   String? _restrictedUntilText;
   // -------------------------------------------------------
 
-  static const double feePerKm = 1.0;
+  // The owner's delivery fee rule (price per km, minimum, maximum). Starts as
+  // the old rule (PHP 1 per km) and is replaced live from settings/labor_config.
+  DeliveryFeeRule _feeRule = DeliveryFeeRule.standard;
+  StreamSubscription<Map<String, dynamic>?>? _feeRuleSub;
 
   static const Map<String, String> _nominatimHeaders = {
     'User-Agent': 'BloominousApp/1.0 (contact: support@bloominous.example)',
@@ -189,22 +225,33 @@ class _DeliveryDetailsPageState extends State<DeliveryDetailsPage> {
     super.initState();
     subtotal = widget.cartTotal;
     streetController.addListener(_onStreetTextChanged);
-    postalCodeController.addListener(_updateFullAddress);
     _checkUserFraudStatus();
+    _watchVouchers();
     // Regions must be loaded BEFORE a saved address can be applied (the
     // address is matched against the region list), so the address book loads
     // right after them.
+    _loadCoverage();
+    _loadGoogleTiles();
+    // Follow the owner's delivery fee rule; if an address is already chosen,
+    // its fee is worked out again with the new rule.
+    _feeRuleSub = ArLabor.watch().listen((config) {
+      if (!mounted) return;
+      setState(() {
+        _feeRule = DeliveryFeeRule.fromConfig(config);
+        if (distanceKm > 0) deliveryFee = _feeRule.feeFor(distanceKm);
+      });
+    });
     _loadRegions().whenComplete(_loadAddressBook);
   }
 
   @override
   void dispose() {
     _fraudStatusSub?.cancel();
+    _feeRuleSub?.cancel();
+    _voucherSub?.cancel();
     _streetSearchDebounce?.cancel();
     streetController.removeListener(_onStreetTextChanged);
-    postalCodeController.removeListener(_updateFullAddress);
     streetController.dispose();
-    postalCodeController.dispose();
     addressController.dispose();
     recipientController.dispose();
     phoneController.dispose();
@@ -217,6 +264,7 @@ class _DeliveryDetailsPageState extends State<DeliveryDetailsPage> {
     try {
       final regions = await PsgcService.getRegions();
       if (mounted) setState(() => _regions = regions);
+      _refreshAllowedRegions(); // not awaited: the list shows now, trimmed a moment later
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -226,6 +274,69 @@ class _DeliveryDetailsPageState extends State<DeliveryDetailsPage> {
     } finally {
       if (mounted) setState(() => _isLoadingRegions = false);
     }
+  }
+
+  // ---- Delivery area: only offer places our branches can deliver to ----
+
+  // Asks Google for a map-tiles session once; the map switches to Google when it arrives.
+  Future<void> _loadGoogleTiles() async {
+    await GoogleMapsService.createTileSession();
+    if (mounted) setState(() => _googleTileUrl = GoogleMapsService.tileUrlTemplate);
+  }
+
+  Future<void> _loadCoverage() async {
+    final cov = await DeliveryCoverage.load();
+    if (!mounted) return;
+    setState(() => _coverage = cov);
+    _refreshAllowedRegions();
+  }
+
+  // Needs BOTH the regions and the coverage; whichever finishes second runs it.
+  Future<void> _refreshAllowedRegions() async {
+    final cov = _coverage;
+    if (cov == null || cov.unlimited || _regions.isEmpty || _regionFilterBusy) return;
+    _regionFilterBusy = true;
+    try {
+      final codes = await cov.allowedRegionCodes(_regions);
+      if (mounted) setState(() => _allowedRegionCodes = codes);
+    } finally {
+      _regionFilterBusy = false;
+    }
+  }
+
+  // What the dropdowns SHOW. The full lists (_regions etc.) stay untouched
+  // because GPS auto-fill and saved addresses match against them. The
+  // currently selected item is always kept, or a dropdown would crash.
+  List<PsgcItem> get _visibleRegions {
+    final allowed = _allowedRegionCodes;
+    if (allowed == null || allowed.isEmpty) return _regions;
+    return _regions.where((r) => allowed.contains(r.code) || r.code == selectedRegionCode).toList();
+  }
+
+  List<PsgcItem> get _visibleProvinces {
+    final cov = _coverage;
+    if (cov == null || cov.unlimited) return _provinces;
+    final keep = cov.filterProvinces(_provinces).map((p) => p.code).toSet();
+    if (keep.isEmpty) return _provinces; // never leave an empty list
+    return _provinces.where((p) => keep.contains(p.code) || p.code == selectedProvinceCode).toList();
+  }
+
+  List<PsgcItem> get _visibleCities {
+    final cov = _coverage;
+    if (cov == null || cov.unlimited) return _cities;
+    final keep = cov.filterCities(_cities).map((c) => c.code).toSet();
+    if (keep.isEmpty) return _cities;
+    return _cities.where((c) => keep.contains(c.code) || c.code == selectedCityCode).toList();
+  }
+
+  // Shown above the dropdowns only when something is really hidden.
+  String get _coverageNote {
+    final cov = _coverage;
+    if (cov == null || cov.unlimited) return '';
+    final hidden = _visibleRegions.length < _regions.length ||
+        _visibleProvinces.length < _provinces.length ||
+        _visibleCities.length < _cities.length;
+    return hidden ? cov.note : '';
   }
 
   Future<void> _onRegionSelected(PsgcItem region) async {
@@ -306,11 +417,6 @@ class _DeliveryDetailsPageState extends State<DeliveryDetailsPage> {
       _barangays = [];
       _isLoadingBarangays = true;
 
-      if (postalCodes.containsKey(city.name)) {
-        postalCodeController.text = postalCodes[city.name]!;
-      } else {
-        postalCodeController.clear();
-      }
       _updateFullAddress();
     });
 
@@ -335,6 +441,58 @@ class _DeliveryDetailsPageState extends State<DeliveryDetailsPage> {
   // Fraud Activity Log) or the server auto-restricts it after a
   // banned-device match. Only the fields submit_order.php actually
   // enforces are read here: isRestricted, restrictedUntil, status.
+  // Watches the customer's unused vouchers. It auto-applies the one redeemed
+  // from Profile, and drops a choice that gets used or removed meanwhile.
+  void _watchVouchers() {
+    final user = FirebaseAuth.instance.currentUser;
+    if (!Voucher.checkoutEnabled || user == null) return;
+
+    _voucherSub = Voucher.watchActive(user.uid).listen(
+      (vouchers) {
+        if (!mounted) return;
+        // Keep the current choice; otherwise use the one from Profile.
+        final wanted = _selectedVoucher?.code ?? Voucher.pendingCode;
+        Voucher? match;
+        String? note;
+        for (final v in vouchers) {
+          if (v.code != wanted) continue;
+          if (v.allows(_itemsSubtotal)) {
+            match = v;
+          } else {
+            note = 'Your voucher needs a minimum order of ₱${v.minSpend.toStringAsFixed(2)}';
+          }
+        }
+        setState(() {
+          _selectedVoucher = match;
+          _voucherNote = note;
+        });
+      },
+      onError: (e) => debugPrint('DeliveryDetails: could not load vouchers: $e'),
+    );
+  }
+
+  // Opens the same Rewards Catalog as the Profile page.
+  Future<void> _openRewardCatalog() async {
+    final user = FirebaseAuth.instance.currentUser;
+    if (user == null) return;
+
+    final pick = await showRewardCatalog(
+      context,
+      customerId: user.uid,
+      atCheckout: true,
+      appliedCode: _selectedVoucher?.code,
+      orderSubtotal: _itemsSubtotal,
+    );
+    if (pick == null || !mounted) return; // closed: change nothing
+
+    // The customer chose by hand, so the Profile auto-apply is finished.
+    Voucher.pendingCode = null;
+    setState(() {
+      _selectedVoucher = pick.voucher;
+      _voucherNote = null;
+    });
+  }
+
   void _checkUserFraudStatus() {
     final user = FirebaseAuth.instance.currentUser;
     if (user == null) return;
@@ -429,7 +587,6 @@ class _DeliveryDetailsPageState extends State<DeliveryDetailsPage> {
     final city = selectedCityName ?? '';
     final province = selectedProvinceName ?? '';
     final region = selectedRegionName ?? '';
-    final postal = postalCodeController.text.trim();
 
     List<String> parts = [];
     if (street.isNotEmpty) parts.add(street);
@@ -437,7 +594,6 @@ class _DeliveryDetailsPageState extends State<DeliveryDetailsPage> {
     if (city.isNotEmpty) parts.add(city);
     if (province.isNotEmpty) parts.add(province);
     if (region.isNotEmpty) parts.add(region);
-    if (postal.isNotEmpty) parts.add(postal);
 
     addressController.text = parts.join(', ');
   }
@@ -669,8 +825,33 @@ class _DeliveryDetailsPageState extends State<DeliveryDetailsPage> {
     ];
 
     // Street line
-    if (road != null) {
-      streetController.text = houseNumber != null ? '$houseNumber $road' : road;
+    // Falls back to the nearest street-like name, then the place's own name,
+    // then the first part of the full address, so the box is not left empty.
+    final streetName = road ??
+        pick('pedestrian') ??
+        pick('footway') ??
+        pick('path') ??
+        pick('residential') ??
+        pick('highway') ??
+        pick('neighbourhood') ??
+        pick('amenity') ??
+        pick('building') ??
+        pick('shop') ??
+        pick('office') ??
+        pick('tourism') ??
+        ((geocoded['name'] is String && (geocoded['name'] as String).trim().isNotEmpty)
+            ? (geocoded['name'] as String).trim()
+            : null) ??
+        ((geocoded['display_name'] is String)
+            ? (geocoded['display_name'] as String).split(',').first.trim()
+            : null);
+    if (streetName != null && streetName.isNotEmpty) {
+      // Silence the suggestion search while the text is set from code.
+      _suppressStreetSearch = true;
+      streetController.text =
+          (houseNumber != null && road != null) ? '$houseNumber $road' : streetName;
+      _suppressStreetSearch = false;
+      if (mounted) setState(() => _streetSuggestions = []);
     }
 
     // ---- 1. REGION ----
@@ -729,10 +910,6 @@ class _DeliveryDetailsPageState extends State<DeliveryDetailsPage> {
 
     setState(() {
       if (barangay != null) selectedBarangayName = barangay.name;
-      // Set the postal code LAST: _onCitySelected clears it for cities that
-      // are not in our small postalCodes table, which would erase the one
-      // from the GPS result.
-      if (postcode != null) postalCodeController.text = postcode;
       _updateFullAddress();
     });
 
@@ -766,7 +943,10 @@ class _DeliveryDetailsPageState extends State<DeliveryDetailsPage> {
     _streetSearchDebounce?.cancel();
     final query = streetController.text.trim();
     if (query.length < 4) {
-      setState(() => _streetSuggestions = []);
+      setState(() {
+        _streetSuggestions = [];
+        _streetOutOfArea = false;
+      });
       return;
     }
     _streetSearchDebounce = Timer(const Duration(milliseconds: 600), () {
@@ -775,25 +955,41 @@ class _DeliveryDetailsPageState extends State<DeliveryDetailsPage> {
   }
 
   Future<void> _searchStreetSuggestions(String query) async {
+    final myId = ++_streetSearchId;
     setState(() => _isSearchingStreet = true);
     try {
+      final cov = await DeliveryCoverage.load();
+      if (!mounted || myId != _streetSearchId) return;
+
       final cityContext = selectedCityName != null ? ', $selectedCityName' : '';
-      final uri = Uri.parse(
-          'https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=0&limit=5&countrycodes=ph&q=${Uri.encodeComponent('$query$cityContext, Philippines')}');
+      // With a delivery area, ask OpenStreetMap to look only inside the box that
+      // holds the circles (viewbox + bounded=1) and ask for more, since some
+      // results will still be dropped by the precise check below.
+      var url = 'https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=0'
+          '&limit=${cov.unlimited ? 5 : 10}&countrycodes=ph'
+          '&q=${Uri.encodeComponent('$query$cityContext, Philippines')}';
+      if (!cov.unlimited) {
+        final b = cov.bounds;
+        url += '&viewbox=${b.west},${b.north},${b.east},${b.south}&bounded=1';
+      }
       final res = await http
-          .get(uri, headers: _nominatimHeaders)
+          .get(Uri.parse(url), headers: _nominatimHeaders)
           .timeout(const Duration(seconds: 8));
-      if (res.statusCode != 200 || !mounted) return;
+      if (res.statusCode != 200 || !mounted || myId != _streetSearchId) return;
 
       final data = jsonDecode(res.body) as List;
+      final found = data
+          .map((e) => AddressSuggestion(
+        displayName: e['display_name'] as String,
+        lat: double.parse(e['lat'] as String),
+        lng: double.parse(e['lon'] as String),
+      ))
+          .toList();
+      // The box has corners outside the circles, so check each result exactly.
+      final inside = found.where((s) => cov.covers(s.lat, s.lng)).take(5).toList();
       setState(() {
-        _streetSuggestions = data
-            .map((e) => AddressSuggestion(
-          displayName: e['display_name'] as String,
-          lat: double.parse(e['lat'] as String),
-          lng: double.parse(e['lon'] as String),
-        ))
-            .toList();
+        _streetSuggestions = inside;
+        _streetOutOfArea = inside.isEmpty && found.isNotEmpty;
       });
     } catch (e) {
       debugPrint('Address search failed: $e');
@@ -803,18 +999,42 @@ class _DeliveryDetailsPageState extends State<DeliveryDetailsPage> {
   }
 
   Future<void> _onStreetSuggestionSelected(AddressSuggestion suggestion) async {
+    // Stop any pending/running search so the list does not re-open after the tap.
+    _streetSearchDebounce?.cancel();
+    _streetSearchId++; // ignore any search still on its way
+    _suppressStreetSearch = true;
     setState(() {
+      _isSearchingStreet = false;
       streetController.text = suggestion.displayName.split(',').first;
+      streetController.selection = TextSelection.collapsed(offset: streetController.text.length);
       _streetSuggestions = [];
+      _streetOutOfArea = false;
     });
+    _suppressStreetSearch = false;
+    FocusManager.instance.primaryFocus?.unfocus();
     _updateFullAddress();
 
+    // The picked place is where the flowers go (gift OR the customer's own order):
+    // measure the distance, check the branch's delivery radius, draw the route.
     if (sendAsGift) {
       setState(() {
         _recipientLat = suggestion.lat;
         _recipientLng = suggestion.lng;
       });
-      await _calculateDeliveryFeeForDestination(suggestion.lat, suggestion.lng);
+    }
+    try {
+      await _calculateDeliveryFeeForDestination(
+        suggestion.lat,
+        suggestion.lng,
+        isSenderLocation: !sendAsGift,
+      );
+    } catch (e) {
+      debugPrint('Suggestion fee calculation failed: $e');
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not measure the distance: $e')),
+        );
+      }
     }
   }
 
@@ -852,8 +1072,15 @@ class _DeliveryDetailsPageState extends State<DeliveryDetailsPage> {
       {bool isSenderLocation = false}) async {
     setState(() => isCalculatingFee = true);
     try {
-      final branchesList = await InventoryData.getBranchesStream().first;
-      if (branchesList.isEmpty) throw 'No branches found to calculate delivery';
+      final rawBranches = await InventoryData.getBranchesStream().first;
+      if (rawBranches.isEmpty) throw 'No branches found to calculate delivery';
+
+      // Measure from where each branch REALLY is (a missing / duplicated saved
+      // pin is replaced by a position found from the branch address).
+      final branchesList = await BranchLocator.resolve(rawBranches);
+      if (branchesList.isEmpty) {
+        throw 'The shop has not set the branch locations yet. Please contact the shop.';
+      }
 
       // Only branches whose delivery radius covers this address can take the
       // order. `minDistance` is the nearest branch that CAN deliver here.
@@ -868,10 +1095,15 @@ class _DeliveryDetailsPageState extends State<DeliveryDetailsPage> {
       double nearestAnyMeters = double.infinity;
       String nearestAnyName = "";
       double? nearestAnyRadiusKm;
+      double? closestRadiusKm;
+
+      // Branches that pass the quick straight-line check. The REAL limit is the
+      // road distance, measured for each of them right after this loop.
+      final List<Map<String, dynamic>> candidates = [];
 
       for (var branch in branchesList) {
-        double bLat = branch['latitude']?.toDouble() ?? 14.7573;
-        double bLng = branch['longitude']?.toDouble() ?? 120.9439;
+        double bLat = (branch['latitude'] as num).toDouble();
+        double bLng = (branch['longitude'] as num).toDouble();
         double distance = Geolocator.distanceBetween(bLat, bLng, destLat, destLng);
 
         // No radius saved (an older branch) = no limit, as before.
@@ -884,15 +1116,64 @@ class _DeliveryDetailsPageState extends State<DeliveryDetailsPage> {
           nearestAnyRadiusKm = hasLimit ? radiusKm : null;
         }
 
-        final canDeliverHere = radiusKm == null || radiusKm <= 0 || distance / 1000 <= radiusKm;
+        final canDeliverHere = radiusKm == null || radiusKm <= 0 || (distance / 1000).floor() <= radiusKm; // whole km only: 35.2 km counts as 35
         if (!canDeliverHere) continue;
 
-        if (distance < minDistance) {
-          minDistance = distance;
-          closestBranchId = branch['id'] ?? "";
-          closestBranchName = branch['name'] ?? "Main Branch";
-          branchLat = bLat;
-          branchLng = bLng;
+        candidates.add({
+          'id': branch['id'] ?? "",
+          'name': branch['name'] ?? "Main Branch",
+          'lat': bLat,
+          'lng': bLng,
+          'meters': distance,
+          'radiusKm': hasLimit ? radiusKm : null,
+        });
+      }
+
+      // Straight-line is only a filter (a road is never shorter than the straight
+      // line). Measure the road for each candidate (Google, else OpenStreetMap) and
+      // apply the radius to THAT. If a road can't be measured, the straight-line
+      // check above stands.
+      double? chosenRoadKm; // road km of the chosen branch (null = not measured)
+      String tooFarByRoadMessage = '';
+      double bestCheckKm = double.infinity;
+      double? tooFarKm;
+      final roadResults = await Future.wait(candidates.map((c) async {
+        try {
+          final r = await GoogleMapsService.calculateRoute(
+            originLat: c['lat'] as double,
+            originLng: c['lng'] as double,
+            destLat: destLat,
+            destLng: destLng,
+          );
+          return (r['distanceKm'] as num).toDouble();
+        } catch (_) {
+          return null;
+        }
+      }));
+      for (var i = 0; i < candidates.length; i++) {
+        final c = candidates[i];
+        final double? rk = roadResults[i];
+        final double checkKm = rk ?? ((c['meters'] as double) / 1000);
+        final double? cRadius = c['radiusKm'] as double?;
+        final bool ok = cRadius == null || checkKm.floor() <= cRadius; // whole km only
+        if (!ok) {
+          if (tooFarKm == null || checkKm < tooFarKm) {
+            tooFarKm = checkKm;
+            tooFarByRoadMessage =
+                '${c['name']} delivers within ${cRadius!.toStringAsFixed(cRadius % 1 == 0 ? 0 : 1)} km, '
+                'and this address is about ${checkKm.toStringAsFixed(1)} km away by road.';
+          }
+          continue;
+        }
+        if (checkKm < bestCheckKm) {
+          bestCheckKm = checkKm;
+          chosenRoadKm = rk;
+          minDistance = c['meters'] as double;
+          closestBranchId = c['id'] as String;
+          closestBranchName = c['name'] as String;
+          branchLat = c['lat'] as double;
+          branchLng = c['lng'] as double;
+          closestRadiusKm = cRadius;
         }
       }
 
@@ -905,9 +1186,12 @@ class _DeliveryDetailsPageState extends State<DeliveryDetailsPage> {
         final double? shownRadiusKm = nearestAnyRadiusKm;
         final String shownBranchName = nearestAnyName;
         final double shownMeters = nearestAnyMeters;
+        final String shownRoadMessage = tooFarByRoadMessage;
         setState(() {
           _outsideDeliveryArea = true;
-          _outsideAreaMessage = shownRadiusKm != null
+          _outsideAreaMessage = shownRoadMessage.isNotEmpty
+              ? shownRoadMessage
+              : shownRadiusKm != null
               ? '$shownBranchName delivers within ${shownRadiusKm.toStringAsFixed(shownRadiusKm % 1 == 0 ? 0 : 1)} km, '
               'and this address is about ${(shownMeters / 1000).toStringAsFixed(1)} km away.'
               : 'We could not find a branch that delivers to this address.';
@@ -916,6 +1200,7 @@ class _DeliveryDetailsPageState extends State<DeliveryDetailsPage> {
           deliveryFee = 0;
           _branchLat = null;
           _branchLng = null;
+          _branchRadiusKm = null;
           if (isSenderLocation) {
             _customerLat = destLat;
             _customerLng = destLng;
@@ -930,18 +1215,11 @@ class _DeliveryDetailsPageState extends State<DeliveryDetailsPage> {
       double finalDistanceKm = 0.0;
       bool usedRoutesApi = false;
 
-      try {
-        if (branchLat != null && branchLng != null) {
-          final routeData = await GoogleMapsService.calculateRoute(
-            originLat: branchLat,
-            originLng: branchLng,
-            destLat: destLat,
-            destLng: destLng,
-          );
-          finalDistanceKm = routeData['distanceKm'];
-          usedRoutesApi = true;
-        }
-      } catch (routesError) {
+      // The road distance was already measured above (Google, else OpenStreetMap).
+      if (chosenRoadKm != null) {
+        finalDistanceKm = chosenRoadKm;
+        usedRoutesApi = true;
+      } else {
         double straightLineKm = minDistance / 1000;
         if (straightLineKm < 3) {
           finalDistanceKm = straightLineKm * 1.3;
@@ -958,8 +1236,11 @@ class _DeliveryDetailsPageState extends State<DeliveryDetailsPage> {
         nearestBranchName = closestBranchName;
         distanceKm = finalDistanceKm;
         isUsingRealRoadDistance = usedRoutesApi;
+        // If Google failed during the route, the map must fall back to OpenStreetMap too.
+        _googleTileUrl = GoogleMapsService.tileUrlTemplate;
         _branchLat = branchLat;
         _branchLng = branchLng;
+        _branchRadiusKm = closestRadiusKm;
         if (isSenderLocation) {
           _customerLat = destLat;
           _customerLng = destLng;
@@ -967,7 +1248,7 @@ class _DeliveryDetailsPageState extends State<DeliveryDetailsPage> {
           _recipientLat = destLat;
           _recipientLng = destLng;
         }
-        deliveryFee = distanceKm * feePerKm;
+        deliveryFee = _feeRule.feeFor(distanceKm);
         InventoryData.selectedBranchId = closestBranchId;
       });
     } finally {
@@ -983,7 +1264,32 @@ class _DeliveryDetailsPageState extends State<DeliveryDetailsPage> {
   /// order service both understand.
   DeliverySchedule _currentSchedule() => _scheduleEnabled
       ? DeliverySchedule.scheduled(date: _scheduleDate, slot: _scheduleSlot)
-      : const DeliverySchedule.asap();
+      : DeliverySchedule.asap(asapTime: _asapTime);
+
+  /// ASAP: opens the clock so the customer can set "deliver by" (today).
+  Future<void> _pickAsapTime() async {
+    final earliest = DeliveryScheduleRules.earliestAsapMinute();
+    if (earliest == null) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('Set times are closed for today. We will deliver as soon as we can.')));
+      return;
+    }
+    final current = _asapTime == null ? null : DeliveryScheduleRules.parseAsapTime(_asapTime!);
+    final start = (current != null && current >= earliest) ? current : earliest;
+    final picked = await showTimePicker(
+      context: context,
+      initialTime: TimeOfDay(hour: start ~/ 60, minute: start % 60),
+      helpText: 'DELIVER BY (TODAY)',
+    );
+    if (picked == null || !mounted) return;
+    final value = DeliveryScheduleRules.asapTimeValue(picked.hour * 60 + picked.minute);
+    final error = DeliveryScheduleRules.validate(DeliverySchedule.asap(asapTime: value));
+    if (error != null) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(error)));
+      return;
+    }
+    setState(() => _asapTime = value);
+  }
 
   void _onScheduleModeChanged(bool scheduled) {
     setState(() {
@@ -1173,8 +1479,6 @@ class _DeliveryDetailsPageState extends State<DeliveryDetailsPage> {
       setState(() {
         // The dropdown crashes if its value is not in its list, so only set a barangay we matched.
         selectedBarangayName = barangay?.name;
-        // Postal code goes in LAST: _onCitySelected overwrites it for cities outside our small table.
-        postalCodeController.text = a.postalCode;
         _activeSavedAddressId = a.id;
         _updateFullAddress();
       });
@@ -1227,7 +1531,6 @@ class _DeliveryDetailsPageState extends State<DeliveryDetailsPage> {
     _suppressStreetSearch = true;
     streetController.clear();
     _suppressStreetSearch = false;
-    postalCodeController.clear();
     setState(() {
       selectedRegionCode = null;
       selectedRegionName = null;
@@ -1306,7 +1609,6 @@ class _DeliveryDetailsPageState extends State<DeliveryDetailsPage> {
       cityName: _capText(selectedCityName ?? '', 100),
       barangay: _capText(selectedBarangayName!, 100),
       street: _capText(street, 200),
-      postalCode: _capText(postalCodeController.text.trim(), 10),
       destLat: lat,
       destLng: lng,
       isDefault: isDefault,
@@ -1378,7 +1680,17 @@ class _DeliveryDetailsPageState extends State<DeliveryDetailsPage> {
     }
   }
 
-  double get total => subtotal + deliveryFee;
+  // Price of the products only. For AR bouquets `subtotal` also contains
+  // labor, which the server does not discount.
+  double get _itemsSubtotal => widget.cartItems.fold(0.0, (sum, item) {
+        final price = num.tryParse('${item['price']}') ?? 0;
+        final qty = num.tryParse('${item['qty']}') ?? 1;
+        return sum + price * qty;
+      });
+
+  double get voucherDiscount => _selectedVoucher?.discountFor(_itemsSubtotal) ?? 0.0;
+
+  double get total => subtotal - voucherDiscount + deliveryFee;
 
   String _formatFee(double amount) {
     if (amount == 0) return '0';
@@ -1522,12 +1834,27 @@ class _DeliveryDetailsPageState extends State<DeliveryDetailsPage> {
         destinationLng: sendAsGift ? _recipientLng : _customerLng,
         notes: notesController.text,
         deliverySchedule: _currentSchedule(),
+        bouquet: widget.bouquet,
+        voucherCode: _selectedVoucher?.code,
       );
 
       debugPrint('Order placed: ${result.invoiceId} (${result.orderId})');
+      Voucher.pendingCode = null; // never auto-apply it to the next order
 
       // The order exists now, so it is safe to remember the address for next time.
       await _autoSaveAddressAfterOrder();
+
+      // The order exists on the server, so those items leave the saved cart
+      // (same as the website's checkout). Best-effort: a failure here must never
+      // block the payment step.
+      try {
+        for (final item in widget.cartItems) {
+          final id = item['id']?.toString() ?? '';
+          if (id.isNotEmpty) await CartData.removeItem(id);
+        }
+      } catch (e) {
+        debugPrint('Order placed, but the cart could not be updated: $e');
+      }
 
       if (method == 'gcash' || method == 'maya') {
         // STEP 2 (e-wallet only) — the order exists now, so open payment.
@@ -1613,6 +1940,10 @@ class _DeliveryDetailsPageState extends State<DeliveryDetailsPage> {
           _outsideDeliveryArea = true;
           _outsideAreaMessage = e.message;
         });
+      } else if (e.code == 'INVALID_VOUCHER') {
+        // Already used or expired: remove it so the total is correct again.
+        Voucher.pendingCode = null;
+        setState(() => _selectedVoucher = null);
       } else if (e.code == 'INVALID_SCHEDULE') {
         // The server rejected the chosen window (e.g. it slipped inside the
         // 3-hour lead): clear it so the customer must pick a valid one again.
@@ -1871,12 +2202,19 @@ class _DeliveryDetailsPageState extends State<DeliveryDetailsPage> {
                 context,
                 title: 'Delivery Location',
                 children: [
+                  if (_coverageNote.isNotEmpty) ...[
+                    Text(
+                      _coverageNote,
+                      style: TextStyle(fontSize: 11, color: isDark ? Colors.grey[400] : Colors.grey[600]),
+                    ),
+                    const SizedBox(height: 12),
+                  ],
                   _psgcDropdown<PsgcItem>(
                     context: context,
                     label: 'Select Region',
                     icon: Icons.map_outlined,
                     value: selectedRegionCode,
-                    items: _regions,
+                    items: _visibleRegions,
                     isLoading: _isLoadingRegions,
                     onChanged: (item) => item != null ? _onRegionSelected(item) : null,
                   ),
@@ -1887,7 +2225,7 @@ class _DeliveryDetailsPageState extends State<DeliveryDetailsPage> {
                       label: 'Select Province',
                       icon: Icons.explore_outlined,
                       value: selectedProvinceCode,
-                      items: _provinces,
+                      items: _visibleProvinces,
                       isLoading: _isLoadingProvinces,
                       enabled: selectedRegionCode != null,
                       onChanged: (item) => item != null ? _onProvinceSelected(item) : null,
@@ -1899,7 +2237,7 @@ class _DeliveryDetailsPageState extends State<DeliveryDetailsPage> {
                     label: 'Select City/Municipality',
                     icon: Icons.location_city_outlined,
                     value: selectedCityCode,
-                    items: _cities,
+                    items: _visibleCities,
                     isLoading: _isLoadingCities,
                     enabled: _cities.isNotEmpty,
                     onChanged: (item) => item != null ? _onCitySelected(item) : null,
@@ -1925,20 +2263,13 @@ class _DeliveryDetailsPageState extends State<DeliveryDetailsPage> {
                   const SizedBox(height: 14),
                   _polishedField(
                     context: context,
-                    controller: postalCodeController,
-                    label: 'Postal Code',
-                    icon: Icons.local_post_office_outlined,
-                    keyboardType: TextInputType.number,
-                  ),
-                  const SizedBox(height: 14),
-                  _polishedField(
-                    context: context,
                     controller: streetController,
                     label: sendAsGift
                         ? 'Search recipient\'s Street / Building / House No.'
                         : 'Street Name, Building, House No.',
                     icon: Icons.edit_road_outlined,
                     maxLines: 2,
+                    onTapOutside: (_) {},
                     suffixIcon: _isSearchingStreet
                         ? const Padding(
                       padding: EdgeInsets.all(14),
@@ -1963,16 +2294,27 @@ class _DeliveryDetailsPageState extends State<DeliveryDetailsPage> {
                       ),
                       child: Column(
                         children: _streetSuggestions
-                            .map((s) => ListTile(
-                          dense: true,
-                          leading: const Icon(Icons.location_on_outlined, color: Color(0xFFF4B400), size: 20),
-                          title: Text(s.displayName,
-                              style: TextStyle(fontSize: 12, color: isDark ? Colors.white : Colors.black87),
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis),
-                          onTap: () => _onStreetSuggestionSelected(s),
+                            .map((s) => Material(
+                          color: Colors.transparent,
+                          child: ListTile(
+                            dense: true,
+                            leading: const Icon(Icons.location_on_outlined, color: Color(0xFFF4B400), size: 20),
+                            title: Text(s.displayName,
+                                style: TextStyle(fontSize: 12, color: isDark ? Colors.white : Colors.black87),
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis),
+                            onTap: () => _onStreetSuggestionSelected(s),
+                          ),
                         ))
                             .toList(),
+                      ),
+                    ),
+                  if (_streetOutOfArea && _streetSuggestions.isEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 8, left: 4),
+                      child: Text(
+                        'That place is outside our delivery area.',
+                        style: TextStyle(fontSize: 11, color: isDark ? Colors.orange[300] : Colors.orange[800]),
                       ),
                     ),
                   if (sendAsGift && _recipientLat != null)
@@ -2116,6 +2458,8 @@ class _DeliveryDetailsPageState extends State<DeliveryDetailsPage> {
                     onModeChanged: _onScheduleModeChanged,
                     onPickDate: _pickScheduleDate,
                     onSlotSelected: (slot) => setState(() => _scheduleSlot = slot),
+                    asapTime: _asapTime,
+                    onPickAsapTime: _pickAsapTime,
                   ),
                 ],
               ),
@@ -2203,6 +2547,62 @@ class _DeliveryDetailsPageState extends State<DeliveryDetailsPage> {
                 ],
               ),
 
+              if (Voucher.checkoutEnabled) ...[
+                const SizedBox(height: 20),
+                _sectionCard(
+                  context,
+                  title: 'Reward Voucher',
+                  children: [
+                    InkWell(
+                      borderRadius: BorderRadius.circular(14),
+                      // Locked while sending, or if the account can't order.
+                      onTap: (isLoading || _isAccountBlocked || _isAccountRestricted)
+                          ? null
+                          : _openRewardCatalog,
+                      child: Container(
+                        padding: const EdgeInsets.all(14),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFF4B400).withOpacity(isDark ? 0.12 : 0.08),
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(color: const Color(0xFFF4B400).withOpacity(0.35)),
+                        ),
+                        child: Row(
+                          children: [
+                            const Icon(Icons.local_activity_outlined, color: Color(0xFFF4B400)),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    _selectedVoucher == null
+                                        ? 'Select a reward'
+                                        : rewardTitle(_selectedVoucher!.discountPercentage),
+                                    style: TextStyle(
+                                        fontWeight: FontWeight.bold,
+                                        color: isDark ? Colors.white : Colors.black87),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    _selectedVoucher == null
+                                        ? (_voucherNote ?? 'Tap to open the Rewards Catalog')
+                                        : 'Applied. You save ₱${voucherDiscount.toStringAsFixed(2)}',
+                                    style: TextStyle(
+                                        fontSize: 12,
+                                        color: isDark ? Colors.grey[400] : Colors.grey[700]),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            Icon(Icons.chevron_right, color: isDark ? Colors.grey[400] : Colors.grey[600]),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+
               const SizedBox(height: 24),
               _buildOrderSummary(context),
               const SizedBox(height: 28),
@@ -2284,10 +2684,15 @@ class _DeliveryDetailsPageState extends State<DeliveryDetailsPage> {
     TextInputType keyboardType = TextInputType.text,
     int maxLines = 1,
     Widget? suffixIcon,
+    // Pass () {} to keep the keyboard open when the user taps elsewhere (the street
+    // box needs this, otherwise tapping a suggestion first closes the keyboard,
+    // the page shifts, and the tap is lost).
+    TapRegionCallback? onTapOutside,
   }) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     return TextField(
       controller: controller,
+      onTapOutside: onTapOutside,
       keyboardType: keyboardType,
       maxLines: maxLines,
       style: TextStyle(color: isDark ? Colors.white : Colors.black87),
@@ -2411,7 +2816,8 @@ class _DeliveryDetailsPageState extends State<DeliveryDetailsPage> {
               ),
               children: [
                 TileLayer(
-                  urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+                  key: ValueKey(_googleTileUrl ?? 'osm'), // reload tiles when the source changes
+                  urlTemplate: _googleTileUrl ?? 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
                   userAgentPackageName: 'com.bloominous.app',
                 ),
                 PolylineLayer(
@@ -2439,13 +2845,56 @@ class _DeliveryDetailsPageState extends State<DeliveryDetailsPage> {
                 ),
               ],
             ),
+            // Distance + delivery radius badge (top-left of the map).
+            Positioned(
+              left: 8,
+              top: 8,
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(10),
+                  boxShadow: [BoxShadow(color: Colors.black.withOpacity(0.2), blurRadius: 6)],
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Icon(Icons.route_rounded, size: 14, color: Color(0xFFF4B400)),
+                        const SizedBox(width: 5),
+                        Text(
+                          '${distanceKm.toStringAsFixed(1)} km',
+                          style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: Colors.black87),
+                        ),
+                      ],
+                    ),
+                    if (_branchRadiusKm != null)
+                      Text(
+                        'Delivers within ${_branchRadiusKm!.toStringAsFixed(_branchRadiusKm! % 1 == 0 ? 0 : 1)} km',
+                        style: const TextStyle(fontSize: 9, fontWeight: FontWeight.w700, color: Colors.black54),
+                      ),
+                  ],
+                ),
+              ),
+            ),
             Positioned(
               right: 6,
               bottom: 4,
               child: Container(
                 padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
                 decoration: BoxDecoration(color: Colors.white.withOpacity(0.8), borderRadius: BorderRadius.circular(4)),
-                child: const Text('© OpenStreetMap contributors', style: TextStyle(fontSize: 8, color: Colors.black54)),
+                child: Text(
+                    _googleTileUrl != null
+                        ? 'Map data © Google'
+                        : (GoogleMapsService.lastTileError != null
+                            ? '© OpenStreetMap | Google map off: ${GoogleMapsService.lastTileError}'
+                            : '© OpenStreetMap contributors'),
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 8, color: Colors.black54)),
               ),
             ),
           ],
@@ -2476,11 +2925,10 @@ class _DeliveryDetailsPageState extends State<DeliveryDetailsPage> {
       child: Column(
         children: [
           _summaryRow(context, 'Subtotal', subtotal.toStringAsFixed(2)),
-          _summaryRow(
-            context,
-            distanceKm > 0 ? 'Delivery Fee (${distanceKm.toStringAsFixed(1)}km × ₱1)' : 'Delivery Fee',
-            _formatFee(deliveryFee),
-          ),
+          if (_selectedVoucher != null)
+            _summaryRow(context, 'Voucher (${_selectedVoucher!.discountPercentage}% off)',
+                '-${voucherDiscount.toStringAsFixed(2)}'),
+          _summaryRow(context, 'Delivery Fee', _formatFee(deliveryFee)),
           // What the customer chose on the Delivery Date & Time card.
           Padding(
             padding: const EdgeInsets.symmetric(vertical: 4),
@@ -2515,15 +2963,33 @@ class _DeliveryDetailsPageState extends State<DeliveryDetailsPage> {
     );
   }
 
-  Widget _summaryRow(BuildContext context, String label, String formattedAmount) {
+  // One "label ........ amount" line. The label side is Expanded (it takes the
+  // space that is left and wraps if needed) and the amount keeps its own size,
+  // so the two can never overlap, whatever the screen width.
+  Widget _summaryRow(BuildContext context, String label, String formattedAmount, {String? detail}) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
+    final muted = isDark ? Colors.grey[400] : Colors.grey;
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 4),
       child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(label, style: TextStyle(color: isDark ? Colors.grey[400] : Colors.grey)),
-          Text('₱$formattedAmount', style: TextStyle(color: isDark ? Colors.white : Colors.black87)),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(label, style: TextStyle(color: muted)),
+                if (detail != null)
+                  Text(detail, style: TextStyle(fontSize: 11, color: muted)),
+              ],
+            ),
+          ),
+          const SizedBox(width: 12),
+          Text(
+              formattedAmount.startsWith('-')
+                  ? '-₱${formattedAmount.substring(1)}'
+                  : '₱$formattedAmount',
+              style: TextStyle(color: isDark ? Colors.white : Colors.black87)),
         ],
       ),
     );

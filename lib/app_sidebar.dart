@@ -20,7 +20,6 @@ import 'sales_anomalies_page.dart';
 import 'delivery_status_page.dart'; // must export a public `DeliveryStatusPage` class
 import 'invoice_portal_page.dart';
 import 'admin_audit_log_page.dart';
-import 'override_codes_page.dart';
 import 'session_helper.dart';
 
 class AppSidebar extends StatelessWidget {
@@ -129,10 +128,6 @@ class AppSidebar extends StatelessWidget {
                       FraudAnalyticsPage(role: role), isDark, textColor, isHidden: !isAdmin),
                   _item(context, 'Admin Activity Log', Icons.fact_check, 'audit_log',
                       AdminAuditLogPage(role: role), isDark, textColor, isHidden: !isAdmin),
-                  // Mobile equivalent of override_codes.php. Shares the same
-                  // Firestore collections as web, so batches sync both ways.
-                  _item(context, 'Override Codes', Icons.vpn_key, 'override_codes',
-                      OverrideCodesPage(role: role), isDark, textColor, isHidden: !isAdmin),
                   _item(context, 'Sales Anomalies', Icons.warning_amber, 'anomalies',
                       SalesAnomaliesPage(role: role), isDark, textColor, isHidden: !isAdmin),
                   _item(context, 'Inventory', Icons.inventory_2, 'inventory',

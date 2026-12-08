@@ -6,6 +6,7 @@ import 'package:model_viewer_plus/model_viewer_plus.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'inventory_data.dart';
+import 'cart_data.dart';
 import 'delivery_details_page.dart';
 import 'auth_page.dart';
 import 'ai_assistant_page.dart';
@@ -41,6 +42,12 @@ class _ProductCatalogPageState extends State<ProductCatalogPage>
   // flagged customer sees the same warning while browsing on mobile,
   // not just at checkout.
   StreamSubscription<DocumentSnapshot>? _restrictionSub;
+
+  // The cart lives in Firestore (carts/{uid}, see cart_data.dart) so it survives
+  // closing the app and is shared with the website. These two maps are just a live
+  // copy of it for the screen; _sheetSetState lets the open cart sheet redraw.
+  StreamSubscription<List<Map<String, dynamic>>>? _cartSub;
+  StateSetter? _sheetSetState;
   bool _isAccountRestricted = false;
   String? _restrictedUntilText;
   bool _restrictionBannerDismissed = false;
@@ -51,6 +58,7 @@ class _ProductCatalogPageState extends State<ProductCatalogPage>
     _loadBranchDetails();
     _getCurrentLocation();
     _listenToRestrictionStatus();
+    _listenToCart();
 
     _pageFadeController = AnimationController(
       vsync: this,
@@ -66,6 +74,7 @@ class _ProductCatalogPageState extends State<ProductCatalogPage>
   @override
   void dispose() {
     _restrictionSub?.cancel();
+    _cartSub?.cancel();
     _pageFadeController.dispose();
     _searchController.dispose();
     super.dispose();
@@ -271,13 +280,55 @@ class _ProductCatalogPageState extends State<ProductCatalogPage>
     );
   }
 
-  void _addToCart(Map<String, dynamic> product) {
-    _requireLogin(() {
+  /// Starts (or restarts) the live copy of the customer's saved cart.
+  /// Safe to call again after logging in: the old listener is replaced.
+  void _listenToCart() {
+    _cartSub?.cancel();
+    _cartSub = null;
+    final user = FirebaseAuth.instance.currentUser;
+    if (user == null || user.isAnonymous) return; // guests have no saved cart
+
+    _cartSub = CartData.getCartStream().listen((items) {
+      if (!mounted) return;
       setState(() {
-        String id = product['id'];
-        _cart[id] = (_cart[id] ?? 0) + 1;
-        _cartItemDetails[id] = product;
+        _cart.clear();
+        _cartItemDetails.clear();
+        for (final item in items) {
+          final id = item['id'] as String;
+          _cart[id] = item['qty'] as int;
+          _cartItemDetails[id] = {
+            'id': id,
+            'name': item['name'],
+            'price': item['price'],
+            'image': item['image'],
+            if (item['branchId'] != null) 'branchId': item['branchId'],
+          };
+        }
       });
+      // If the cart sheet is open, redraw it too.
+      try {
+        _sheetSetState?.call(() {});
+      } catch (_) {}
+    }, onError: (e) => debugPrint('Cart listener error: $e'));
+  }
+
+  void _showCartError(Object e) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(CartData.friendlyError(e))),
+    );
+  }
+
+  Future<void> _addToCart(Map<String, dynamic> product) async {
+    _requireLogin(() async {
+      // Just logged in? Make sure the saved cart is being listened to.
+      if (_cartSub == null) _listenToCart();
+      try {
+        // Saved to Firestore; the listener above then updates the screen.
+        await CartData.addFromInventory(product);
+      } catch (e) {
+        _showCartError(e);
+      }
       // No snackbar here — the persistent mini-cart bar at the bottom of
       // the screen already shows "N items in cart / View Cart" the
       // instant _cartItemCount goes above 0.
@@ -311,31 +362,29 @@ class _ProductCatalogPageState extends State<ProductCatalogPage>
     });
   }
 
-  void _changeQuantity(String id, int delta) {
-    setState(() {
-      final current = _cart[id] ?? 0;
-      final next = current + delta;
-      if (next <= 0) {
-        _cart.remove(id);
-        _cartItemDetails.remove(id);
-      } else {
-        _cart[id] = next;
-      }
-    });
+  Future<void> _changeQuantity(String id, int delta) async {
+    final next = (_cart[id] ?? 0) + delta;
+    try {
+      await CartData.setQty(id, next); // 0 or less removes the item
+    } catch (e) {
+      _showCartError(e);
+    }
   }
 
-  void _removeFromCart(String id) {
-    setState(() {
-      _cart.remove(id);
-      _cartItemDetails.remove(id);
-    });
+  Future<void> _removeFromCart(String id) async {
+    try {
+      await CartData.removeItem(id);
+    } catch (e) {
+      _showCartError(e);
+    }
   }
 
-  void _clearCart() {
-    setState(() {
-      _cart.clear();
-      _cartItemDetails.clear();
-    });
+  Future<void> _clearCart() async {
+    try {
+      await CartData.clear();
+    } catch (e) {
+      _showCartError(e);
+    }
   }
 
   double get _cartTotal {
@@ -364,6 +413,7 @@ class _ProductCatalogPageState extends State<ProductCatalogPage>
           builder: (context, scrollController) {
             return StatefulBuilder(
               builder: (context, setModalState) {
+                _sheetSetState = setModalState;
                 final theme = Theme.of(context);
                 final isDark = theme.brightness == Brightness.dark;
                 final ids = _cart.keys.toList();
@@ -671,7 +721,7 @@ class _ProductCatalogPageState extends State<ProductCatalogPage>
           },
         );
       },
-    );
+    ).whenComplete(() => _sheetSetState = null);
   }
 
   void _initiateCheckout() {
@@ -1558,6 +1608,18 @@ IconData _iconForCategory(String category) {
       return Icons.card_giftcard_rounded;
     case 'Balloons':
       return Icons.celebration_rounded;
+    case 'Bundle':
+      return Icons.inventory_2_rounded;
+    case 'Flower Baskets':
+      return Icons.shopping_basket_rounded;
+    case 'Box Arrangements':
+      return Icons.all_inbox_rounded;
+    case 'Sympathy Flowers':
+      return Icons.spa_rounded;
+    case 'Wedding Flowers':
+      return Icons.favorite_rounded;
+    case 'Single Stems':
+      return Icons.filter_vintage_rounded;
     default:
       return Icons.sell_rounded;
   }

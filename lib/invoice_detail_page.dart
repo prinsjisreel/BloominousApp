@@ -10,7 +10,9 @@ import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 import 'package:printing/printing.dart';
 import 'package:path_provider/path_provider.dart';
+import 'dart:async';
 import 'dart:convert';
+import 'delivery_service.dart'; // the `deliveries` collection
 
 class InvoiceDetailPage extends StatefulWidget {
   final String orderId;
@@ -26,6 +28,25 @@ class InvoiceDetailPage extends StatefulWidget {
 class _InvoiceDetailPageState extends State<InvoiceDetailPage> {
   bool _autoActionDone = false;
   bool _isProcessing = false;
+
+  // This order's delivery record (collection `deliveries`): proof photo, rider,
+  // who received it. Null when the order has none (old orders keep it on the order).
+  Map<String, dynamic>? _delivery;
+  StreamSubscription<Map<String, dynamic>?>? _deliverySub;
+
+  @override
+  void initState() {
+    super.initState();
+    _deliverySub = DeliveryService.streamOne(widget.orderId).listen((d) {
+      if (mounted) setState(() => _delivery = d);
+    });
+  }
+
+  @override
+  void dispose() {
+    _deliverySub?.cancel();
+    super.dispose();
+  }
 
   final GlobalKey _invoiceKey = GlobalKey();
 
@@ -136,7 +157,9 @@ class _InvoiceDetailPageState extends State<InvoiceDetailPage> {
               return const Center(child: Text('Order not found.'));
             }
 
-            final o = snapshot.data!.data() as Map<String, dynamic>;
+            // The order, with its delivery record laid over it.
+            final o = DeliveryService.overlay(
+                snapshot.data!.data() as Map<String, dynamic>, _delivery);
 
             final paymentStatus = (o['paymentStatus'] ?? ((o['status'] ?? '') == 'cancelled' ? 'Voided' : 'Pending')).toString();
             final channel = (o['type'] == 'POS') ? 'Walk-In' : 'Online';

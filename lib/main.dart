@@ -13,6 +13,7 @@ import 'delivery_dashboard.dart';
 import 'ai_assistant_page.dart';
 import 'connectivity_service.dart';
 import 'sync_manager.dart';
+import 'splash_screen.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -27,6 +28,14 @@ final ValueNotifier<ThemeMode> themeNotifier = ValueNotifier(ThemeMode.system);
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
+
+  // Show the gradient splash right away, then do the startup work behind it.
+  runApp(const SplashScreen());
+  // Count 3 seconds from when the splash is really on screen, not from now.
+  // The 3-second timeout means startup can never get stuck waiting here.
+  final minSplashTime = WidgetsBinding.instance.waitUntilFirstFrameRasterized
+      .timeout(const Duration(seconds: 3), onTimeout: () {})
+      .then((_) => Future.delayed(const Duration(milliseconds: 3000)));
 
   // NEW: read the saved theme choice before anything else renders. This
   // is deliberately placed before Firebase init and before runApp() — it
@@ -45,6 +54,10 @@ void main() async {
 
   String? initError;
 
+  // The gradient splash stays up until runApp() below is reached, so nothing here
+  // may wait forever. The STARTUP lines in the Run log show where it stopped.
+  debugPrint('STARTUP 1: connecting to Firebase');
+
   try {
     await Firebase.initializeApp(
       options: const FirebaseOptions(
@@ -54,14 +67,22 @@ void main() async {
         projectId: "ar-flower-shop-app",
         storageBucket: "ar-flower-shop-app.firebasestorage.app",
       ),
-    );
+    ).timeout(const Duration(seconds: 15));
 
-    await FirebaseAppCheck.instance.activate(
-      androidProvider:
-      kDebugMode ? AndroidProvider.debug : AndroidProvider.playIntegrity,
-      appleProvider:
-      kDebugMode ? AppleProvider.debug : AppleProvider.appAttest,
-    );
+    // App Check gets its own try: if it is slow or fails, the app still opens.
+    debugPrint('STARTUP 2: App Check');
+    try {
+      await FirebaseAppCheck.instance
+          .activate(
+            androidProvider:
+            kDebugMode ? AndroidProvider.debug : AndroidProvider.playIntegrity,
+            appleProvider:
+            kDebugMode ? AppleProvider.debug : AppleProvider.appAttest,
+          )
+          .timeout(const Duration(seconds: 5));
+    } catch (e) {
+      debugPrint('App Check did not finish: $e');
+    }
 
     syncManager.init();
   } catch (e) {
@@ -70,6 +91,9 @@ void main() async {
     "Firebase Error: $e\n\nTip: Check your configuration and network connection.";
   }
 
+  await minSplashTime;
+
+  debugPrint('STARTUP 3: showing the app');
   runApp(BloomApp(initError: initError));
 }
 
@@ -83,7 +107,7 @@ class BloomApp extends StatelessWidget {
       valueListenable: themeNotifier,
       builder: (_, ThemeMode currentMode, __) {
         return MaterialApp(
-          title: 'Bloominous',
+          title: 'BLOOM',
           debugShowCheckedModeBanner: false,
           themeMode: currentMode,
           theme: ThemeData(
@@ -163,7 +187,9 @@ class AppAuthWrapper extends StatelessWidget {
           future: FirebaseFirestore.instance
               .collection('users')
               .doc(user.uid)
-              .get(),
+              .get()
+              // No answer in 10 seconds: show the home page, not an endless spinner.
+              .timeout(const Duration(seconds: 10)),
           builder: (context, userSnap) {
             if (userSnap.connectionState == ConnectionState.waiting) {
               return const Scaffold(

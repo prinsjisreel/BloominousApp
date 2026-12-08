@@ -98,6 +98,98 @@ class PaymentService {
     return checkoutUrl;
   }
 
+  static const String _createReservationSessionEndpoint =
+      'https://honeydew-duck-132160.hostingersite.com/create_reservation_payment_session.php';
+
+  /// Starts a GCash/Maya payment for a Visual Stylist RESERVATION deposit.
+  ///
+  /// The phone sends only the budget; the server works out the 50% deposit,
+  /// talks to PayMongo with ITS OWN secret key, and replies with the payment
+  /// link and the PayMongo session id. Either way the reply is JSON, so every
+  /// failure becomes a readable PaymentSessionException (never a raw crash).
+  /// Returns {'checkoutUrl': String, 'sessionId': String}.
+  static Future<Map<String, dynamic>> startReservationPayment({
+    required String paymentMethod, // 'gcash' | 'maya'
+    required double budget,
+    required String customerName,
+    required String customerEmail,
+    required String eventDate, // yyyy-MM-dd
+  }) async {
+    final user = FirebaseAuth.instance.currentUser;
+    if (user == null) {
+      throw PaymentSessionException('You must be signed in to pay.');
+    }
+    final idToken = await user.getIdToken();
+
+    http.Response response;
+    try {
+      response = await http
+          .post(
+        Uri.parse(_createReservationSessionEndpoint),
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': 'Bearer $idToken',
+        },
+        body: jsonEncode({
+          'paymentMethod': paymentMethod,
+          'budget': budget,
+          'customerName': customerName,
+          'email': customerEmail,
+          'eventDate': eventDate,
+        }),
+      )
+          .timeout(const Duration(seconds: 25));
+    } on TimeoutException {
+      throw PaymentSessionException(
+        'The payment service is taking too long. Please try again in a moment.',
+        code: 'TIMEOUT',
+      );
+    } catch (e) {
+      debugPrint('PaymentService.startReservationPayment request failed: $e');
+      throw PaymentSessionException(
+        'Could not reach the payment service. Please check your internet connection.',
+        code: 'NETWORK',
+      );
+    }
+
+    Map<String, dynamic> data;
+    try {
+      data = jsonDecode(response.body) as Map<String, dynamic>;
+    } catch (_) {
+      // Not JSON = something other than our endpoint answered (for example a
+      // hosting error page). Log what it was so it can be traced, but show
+      // the customer a calm message.
+      debugPrint('Reservation payment endpoint replied HTTP ${response.statusCode} '
+          'with a non-JSON body: ${response.body}');
+      throw PaymentSessionException(
+        'The payment service returned an unexpected response (HTTP ${response.statusCode}). '
+        'Please try again.',
+        code: 'BAD_RESPONSE',
+      );
+    }
+
+    if (data['success'] != true) {
+      // 'detail' (when the server sends one) says WHY it failed, e.g. a PayMongo
+      // message or a missing server setting. Shown in brackets so a tester can see it.
+      final detail = data['detail']?.toString().trim() ?? '';
+      final base = data['message']?.toString() ?? 'Could not start your payment.';
+      throw PaymentSessionException(
+        detail.isEmpty ? base : '$base [$detail]',
+        code: data['code']?.toString(),
+      );
+    }
+
+    final checkoutUrl = data['checkoutUrl'];
+    final sessionId = data['sessionId'];
+    if (checkoutUrl is! String || checkoutUrl.isEmpty || sessionId is! String || sessionId.isEmpty) {
+      throw PaymentSessionException(
+        'The payment page link was missing. Please try again.',
+        code: 'BAD_RESPONSE',
+      );
+    }
+    return {'checkoutUrl': checkoutUrl, 'sessionId': sessionId};
+  }
+
   /// OLD direct-to-PayMongo call. Uses the secret key from inside the app
   /// and trusts the amount the phone sends, so it skips every server-side
   /// check. Kept only so any screen still calling it keeps compiling —
@@ -161,8 +253,10 @@ class PaymentService {
   // session's own ID. The reservation deposit ledger needs this ID so a
   // future webhook (or manual admin confirmation) can look up which PayMongo
   // session a reservation's pending payment corresponds to.
-  // NOTE: still calls PayMongo directly with the secret key. Next step is a
-  // server endpoint for reservations, like create_payment_session.php.
+  // DEPRECATED: the reservation screen now uses startReservationPayment(),
+  // which goes through the server. Once nothing calls this any more, delete it
+  // together with ApiKeys.paymongoSecretKey so the secret leaves the app.
+  @Deprecated('Use PaymentService.startReservationPayment().')
   static Future<Map<String, dynamic>> createCheckoutSessionDetailed({
     required double amount,
     required String description,
@@ -216,8 +310,33 @@ class PaymentService {
         'sessionId': data['data']['id'],
       };
     } else {
-      final error = jsonDecode(response.body);
-      throw Exception('Payment Error: ${error['errors'][0]['detail']}');
+      // PayMongo normally answers an error with JSON. If something else answered
+      // (for example an HTML error page), do NOT read it as JSON - report what
+      // really came back instead of crashing with a FormatException.
+      throw Exception(_describePaymongoFailure(response));
+    }
+  }
+
+  /// Turns a failed PayMongo reply into a readable one-line message.
+  ///  - JSON error  -> "Payment Error: <PayMongo's own reason>"
+  ///  - anything else (HTML page, empty body...) -> the HTTP status plus the
+  ///    page title / first characters, so we can see WHO answered and why.
+  static String _describePaymongoFailure(http.Response response) {
+    final body = response.body.trim();
+    try {
+      final error = jsonDecode(body);
+      return 'Payment Error: ${error['errors'][0]['detail']}';
+    } catch (_) {
+      debugPrint('PayMongo non-JSON error (HTTP ${response.statusCode}): $body');
+      final title = RegExp(r'<title[^>]*>(.*?)</title>',
+              caseSensitive: false, dotAll: true)
+          .firstMatch(body)
+          ?.group(1)
+          ?.trim();
+      final preview = body.length > 200 ? '${body.substring(0, 200)}...' : body;
+      return 'Payment service replied HTTP ${response.statusCode}, not JSON. '
+          '${title != null && title.isNotEmpty ? 'Page title: "$title". ' : ''}'
+          'Start of reply: $preview';
     }
   }
 }

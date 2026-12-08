@@ -22,4 +22,7 @@ class ApiKeys {
 
   // Get this from https://www.pexels.com/api -> your API key
   static const String pexelsApiKey = 'PASTE_YOUR_PEXELS_API_KEY_HERE';
+
+  // Google Maps Platform key (road distance at checkout).
+  static const String googleMapsApiKey = 'PASTE_YOUR_GOOGLE_MAPS_KEY_HERE';
 }

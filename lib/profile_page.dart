@@ -25,6 +25,44 @@ class _ProfilePageState extends State<ProfilePage> {
   bool _isUpdating = false;
   bool _isUploadingPhoto = false;
 
+  @override
+  void initState() {
+    super.initState();
+    _syncAdminAssignedName();
+  }
+
+  /// Employees do not type their own name: the super admin sets it when creating the account
+  /// (saved in employees/{uid}). Older accounts only have it there, so on opening the profile
+  /// we copy it into users/{uid} once. Safe to run every time: it only fills a MISSING name.
+  Future<void> _syncAdminAssignedName() async {
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    if (uid == null) return;
+    try {
+      final db = FirebaseFirestore.instance;
+      final userSnap = await db.collection('users').doc(uid).get();
+      final u = userSnap.data() ?? {};
+      final hasName = ((u['firstName'] ?? '').toString().trim().isNotEmpty) ||
+          ((u['lastName'] ?? '').toString().trim().isNotEmpty);
+      if (hasName) return;
+
+      final empSnap = await db.collection('employees').doc(uid).get();
+      final e = empSnap.data();
+      if (e == null) return;
+      final first = (e['firstName'] ?? '').toString().trim();
+      final middle = (e['middleName'] ?? '').toString().trim();
+      final last = (e['lastName'] ?? '').toString().trim();
+      if (first.isEmpty && last.isEmpty) return;
+
+      await InventoryData.updateOwnProfile(uid, {
+        if (first.isNotEmpty) 'firstName': first,
+        if (middle.isNotEmpty) 'middleName': middle,
+        if (last.isNotEmpty) 'lastName': last,
+      });
+    } catch (err) {
+      debugPrint('Could not copy the assigned name: $err');   // not critical: the profile still opens
+    }
+  }
+
   Future<void> _pickAndUploadPhoto(String uid) async {
     final picker = ImagePicker();
     final picked = await picker.pickImage(source: ImageSource.gallery, maxWidth: 800, imageQuality: 80);
@@ -341,21 +379,26 @@ class _ProfilePageState extends State<ProfilePage> {
                                           fontSize: 10, fontWeight: FontWeight.bold, letterSpacing: 1.0, color: Color(0xFFF59E0B)),
                                     ),
                                   ),
-                                  const SizedBox(height: 20),
-                                  SizedBox(
-                                    width: double.infinity,
-                                    child: OutlinedButton.icon(
-                                      onPressed: () => _showEditProfileDialog(userData, uid),
-                                      icon: const Icon(Icons.edit_outlined, size: 16),
-                                      label: const Text('EDIT PROFILE'),
-                                      style: OutlinedButton.styleFrom(
-                                        foregroundColor: const Color(0xFFF59E0B),
-                                        side: const BorderSide(color: Color(0xFFF59E0B), width: 1.5),
-                                        padding: const EdgeInsets.symmetric(vertical: 14),
-                                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                                  // Employees cannot edit their name (the super admin sets it); they can only
+                                  // change their profile picture by tapping the photo above.
+                                  // Admins and the super admin keep the Edit Profile button.
+                                  if (isAdmin) ...[
+                                    const SizedBox(height: 20),
+                                    SizedBox(
+                                      width: double.infinity,
+                                      child: OutlinedButton.icon(
+                                        onPressed: () => _showEditProfileDialog(userData, uid),
+                                        icon: const Icon(Icons.edit_outlined, size: 16),
+                                        label: const Text('EDIT PROFILE'),
+                                        style: OutlinedButton.styleFrom(
+                                          foregroundColor: const Color(0xFFF59E0B),
+                                          side: const BorderSide(color: Color(0xFFF59E0B), width: 1.5),
+                                          padding: const EdgeInsets.symmetric(vertical: 14),
+                                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                                        ),
                                       ),
                                     ),
-                                  ),
+                                  ],
                                   if (userData == null) ...[
                                     const SizedBox(height: 16),
                                     Container(

@@ -1,3 +1,5 @@
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:flutter/foundation.dart';
 import 'package:intl/intl.dart';
 
 /// One 2-hour delivery window.
@@ -20,24 +22,34 @@ class DeliverySlot {
   });
 }
 
-/// What the customer picked: "as soon as possible" or a date + time window.
+/// What the customer picked: "as soon as possible" (optionally "by" an exact
+/// time today) or a date + time window.
 class DeliverySchedule {
   final bool isAsap;
   final DateTime? date; // only year / month / day matter (Manila calendar day)
   final DeliverySlot? slot;
 
-  const DeliverySchedule.asap()
+  /// ASAP only, optional: "deliver by this time today", as 'HH:mm' on the
+  /// 24-hour Manila clock (e.g. '15:30'). null = plain ASAP, no set time.
+  final String? asapTime;
+
+  const DeliverySchedule.asap({this.asapTime})
       : isAsap = true,
         date = null,
         slot = null;
 
-  const DeliverySchedule.scheduled({this.date, this.slot}) : isAsap = false;
+  const DeliverySchedule.scheduled({this.date, this.slot})
+      : isAsap = false,
+        asapTime = null;
 
   /// The exact JSON object submit_order.php reads as `deliverySchedule`.
-  /// ASAP sends only the mode; the server fills the six order fields with nulls.
+  /// ASAP sends the mode (plus `time` when the customer set one).
   Map<String, dynamic> toPayload() {
     if (isAsap || date == null || slot == null) {
-      return {'mode': 'asap'};
+      return {
+        'mode': 'asap',
+        if (isAsap && asapTime != null && asapTime!.isNotEmpty) 'time': asapTime,
+      };
     }
     return {
       'mode': 'scheduled',
@@ -48,7 +60,11 @@ class DeliverySchedule {
 
   /// Short text for the order summary on screen.
   String get summary {
-    if (isAsap || date == null || slot == null) return 'As soon as possible';
+    if (isAsap || date == null || slot == null) {
+      return (isAsap && asapTime != null && asapTime!.isNotEmpty)
+          ? 'As soon as possible · by ${DeliveryScheduleRules.asapTimeLabel(asapTime!)}'
+          : 'Set a delivery time';
+    }
     return '${DateFormat('EEE, MMM d, yyyy').format(date!)} · ${slot!.label}';
   }
 }
@@ -64,6 +80,42 @@ class DeliverySchedule {
 class DeliveryScheduleRules {
   static const int leadMinutes = 180; // florists need 3 hours to prepare
   static const int maxDaysAhead = 30;
+
+  // ASAP with a set time ("deliver by 3:30 PM today"). Same numbers on the web
+  // (checkout.php) and the server (submit_order.php).
+  static const int asapLeadMinutes = 60;        // at least 1 hour from now
+  // The shop's opening / closing time as minutes after midnight. They start as
+  // 8:00 AM - 6:00 PM and are replaced by loadStoreHours() with whatever the
+  // admin saved in Sales Anomalies > Store Hours (Firestore: settings/store_hours).
+  static int asapEarliestMinute = 8 * 60; // not before opening time
+  static int asapLatestMinute = 18 * 60;  // not after closing time
+
+  /// Bumps every time the hours change, so the checkout card can redraw itself.
+  static final ValueNotifier<int> hoursVersion = ValueNotifier<int>(0);
+  static bool _hoursRequested = false;
+
+  /// Subscribes (once) to the shop hours. It is a LIVE listener: whenever the
+  /// admin saves new hours in Sales Anomalies, this runs again by itself and the
+  /// checkout card redraws - no app restart needed. On any problem the
+  /// 8 AM - 6 PM defaults stay.
+  static void loadStoreHours() {
+    if (_hoursRequested) return;
+    _hoursRequested = true;
+    FirebaseFirestore.instance.collection('settings').doc('store_hours').snapshots().listen((doc) {
+      final data = doc.data();
+      if (data == null) return;
+      final open = parseAsapTime('${data['storeOpenTime'] ?? ''}');
+      final close = parseAsapTime('${data['storeCloseTime'] ?? ''}');
+      if (open == null || close == null || open >= close) return;
+      asapEarliestMinute = open;
+      asapLatestMinute = close;
+      hoursVersion.value++;
+    }, onError: (e) => debugPrint('store_hours could not be read: $e'));
+  }
+
+  /// "8:00 AM to 6:00 PM" - the current shop hours for messages.
+  static String storeHoursText() =>
+      '${asapTimeLabel(asapTimeValue(asapEarliestMinute))} to ${asapTimeLabel(asapTimeValue(asapLatestMinute))}';
 
   static const List<DeliverySlot> slots = [
     DeliverySlot(value: '08:00-10:00', label: '8:00 AM – 10:00 AM', startHour: 8, endHour: 10),
@@ -92,6 +144,8 @@ class DeliveryScheduleRules {
   /// beyond the 30-day window.
   static bool isSlotAvailable(DateTime date, DeliverySlot slot, {DateTime? now}) {
     final current = now ?? manilaNow();
+    // A 2-hour window must fit completely inside the shop's open hours.
+    if (slot.startHour * 60 < asapEarliestMinute || slot.endHour * 60 > asapLatestMinute) return false;
     final start = _slotStart(date, slot);
     if (start.isBefore(current.add(const Duration(minutes: leadMinutes)))) return false;
     if (start.isAfter(_lastAllowedMoment(current))) return false;
@@ -121,11 +175,61 @@ class DeliveryScheduleRules {
     return dateOnly(current).add(const Duration(days: maxDaysAhead));
   }
 
+  /// The earliest "deliver by" time still possible TODAY, as minutes after
+  /// midnight (rounded up to a quarter hour), or null when it is too late today.
+  static int? earliestAsapMinute({DateTime? now}) {
+    final c = now ?? manilaNow();
+    var m = c.hour * 60 + c.minute + asapLeadMinutes;
+    m = ((m + 14) ~/ 15) * 15;
+    if (m < asapEarliestMinute) m = asapEarliestMinute;
+    return m > asapLatestMinute ? null : m;
+  }
+
+  /// 'HH:mm' text for a minute-of-day number (what travels to the server).
+  static String asapTimeValue(int minuteOfDay) =>
+      '${(minuteOfDay ~/ 60).toString().padLeft(2, '0')}:${(minuteOfDay % 60).toString().padLeft(2, '0')}';
+
+  /// Minute-of-day from 'HH:mm', or null when it is not a real time.
+  static int? parseAsapTime(String hhmm) {
+    final m = RegExp(r'^([01]\d|2[0-3]):([0-5]\d)$').firstMatch(hhmm);
+    if (m == null) return null;
+    return int.parse(m.group(1)!) * 60 + int.parse(m.group(2)!);
+  }
+
+  /// '15:30' -> '3:30 PM' (for the screen).
+  static String asapTimeLabel(String hhmm) {
+    final minute = parseAsapTime(hhmm);
+    if (minute == null) return hhmm;
+    final h = minute ~/ 60;
+    final mm = (minute % 60).toString().padLeft(2, '0');
+    final h12 = h % 12 == 0 ? 12 : h % 12;
+    return '$h12:$mm ${h < 12 ? 'AM' : 'PM'}';
+  }
+
   /// Returns a friendly error message, or null when the choice is fine.
   /// Runs before ordering (so the customer gets instant feedback) — the server
   /// repeats the very same checks, so a tampered app cannot skip them.
   static String? validate(DeliverySchedule schedule, {DateTime? now}) {
-    if (schedule.isAsap) return null;
+    if (schedule.isAsap) {
+      final t = schedule.asapTime;
+      final current = now ?? manilaNow();
+      // The time is REQUIRED for "as soon as possible".
+      if (t == null || t.isEmpty) {
+        if (earliestAsapMinute(now: current) == null) {
+          return 'Same-day delivery times are closed for today. Please pick a date and time instead.';
+        }
+        return 'Please set the time you want your flowers delivered today.';
+      }
+      final minute = parseAsapTime(t);
+      if (minute == null) return 'Please choose a valid delivery time.';
+      if (minute < asapEarliestMinute || minute > asapLatestMinute) {
+        return 'We deliver from ${storeHoursText()}. Please choose a time in that range.';
+      }
+      if (minute < current.hour * 60 + current.minute + asapLeadMinutes) {
+        return 'That time is too soon. Please choose a time at least $asapLeadMinutes minutes from now.';
+      }
+      return null;
+    }
     if (schedule.date == null) return 'Please choose a delivery date.';
     if (schedule.slot == null) return 'Please choose a delivery time window.';
 

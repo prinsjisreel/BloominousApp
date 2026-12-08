@@ -163,41 +163,51 @@ class InventoryData {
     });
   }
 
-  static Stream<List<String>> globalCategoriesStream() {
-    return _db.collectionGroup('categories').snapshots().map((snapshot) {
-      final namesFromDocs = snapshot.docs
-          .map((doc) => (doc.data() as Map<String, dynamic>)['name'] as String?)
-          .where((name) => name != null)
-          .cast<String>()
-          .toSet()
-          .toList();
+  // The product categories shown as chips in the shop. The first group is the website's list
+  // (Add Product / Edit Product); the rest are the app's older categories.
+  static const List<String> _defaultCategories = [
+    'Bouquets',
+    'Flower Baskets',
+    'Box Arrangements',
+    'Sympathy Flowers',
+    'Wedding Flowers',
+    'Single Stems',
+    'Bundle',
+    'Flowers',
+    'Chocolates',
+    'Stuffed Toys',
+    'Wines',
+    'Other Items',
+    'Gifts',
+    'Balloons',
+  ];
 
-      final List<String> fallback = [
-        'Flowers',
-        'Chocolates',
-        'Stuffed Toys',
-        'Wines',
-        'Bouquets',
-        'Other Items',
-        'Gifts',
-        'Balloons'
-      ];
+  /// Category chips for the shop. It answers IMMEDIATELY with the default list, so the chips are
+  /// never empty; then, if the database lets us read extra categories (collection group
+  /// 'categories'), those are merged in. If that read is refused or fails, the defaults stay.
+  /// (The old version only emitted from the database read, so when the read was refused the shop
+  ///  showed just "All".)
+  static Stream<List<String>> globalCategoriesStream() async* {
+    List<String> sortedDefaults() {
+      final list = _defaultCategories.toList()..sort();
+      return list;
+    }
 
-      final Set<String> combined = {...namesFromDocs, ...fallback};
-      final List<String> result = combined.toList();
-      result.sort();
-      return result;
-    }).handleError((error) {
-      debugPrint('Error in globalCategoriesStream: $error');
-      return [
-        'Flowers',
-        'Chocolates',
-        'Stuffed Toys',
-        'Wines',
-        'Bouquets',
-        'Other Items'
-      ];
-    });
+    yield sortedDefaults();
+
+    try {
+      await for (final snapshot in _db.collectionGroup('categories').snapshots()) {
+        final namesFromDocs = snapshot.docs
+            .map((doc) => (doc.data() as Map<String, dynamic>)['name'] as String?)
+            .where((name) => name != null && name.trim().isNotEmpty)
+            .cast<String>();
+        final result = {...namesFromDocs, ..._defaultCategories}.toList()..sort();
+        yield result;
+      }
+    } catch (error) {
+      debugPrint('Error in globalCategoriesStream (keeping the default categories): $error');
+      yield sortedDefaults();
+    }
   }
 
   static Stream<List<Map<String, dynamic>>> getUserOrdersStream(
@@ -827,10 +837,15 @@ class InventoryData {
       'createdAt': FieldValue.serverTimestamp(),
     });
 
+    // The name the super admin typed is copied to users/{uid} too: the profile page reads the name
+    // from there, so the employee sees it automatically and never has to type it.
     await db.collection('users').doc(uid).set({
       'uid': uid,
       'email': normalizedEmail,
       'role': resolvedRole,
+      if (firstName != null && firstName.trim().isNotEmpty) 'firstName': firstName.trim(),
+      if (middleName != null && middleName.trim().isNotEmpty) 'middleName': middleName.trim(),
+      if (lastName != null && lastName.trim().isNotEmpty) 'lastName': lastName.trim(),
     });
   }
 

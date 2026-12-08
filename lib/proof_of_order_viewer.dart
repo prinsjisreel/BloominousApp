@@ -14,6 +14,27 @@ String? proofOfOrderUrl(Map<String, dynamic> order) {
   return url.isEmpty ? null : url;
 }
 
+/// The photo of the bouquet a customer built in the AR builder (saved by
+/// submit_order.php as `bouquet.imageUrl` on an order with `isCustomBouquet`).
+/// Null when the order is not an AR bouquet or its photo could not be saved.
+String? bouquetPhotoUrl(Map<String, dynamic> order) {
+  if (order['isCustomBouquet'] != true) return null;
+  final b = order['bouquet'];
+  if (b is! Map) return null;
+  final url = (b['imageUrl'] ?? '').toString().trim();
+  return url.isEmpty ? null : url;
+}
+
+/// The one "order photo" employees and admins can open: the POS proof photo
+/// if the order has one, otherwise the AR bouquet photo (the reference for
+/// making the bouquet).
+String? orderPhotoUrl(Map<String, dynamic> order) =>
+    proofOfOrderUrl(order) ?? bouquetPhotoUrl(order);
+
+/// True when [orderPhotoUrl] is the bouquet reference (not a POS proof photo).
+bool orderPhotoIsBouquet(Map<String, dynamic> order) =>
+    proofOfOrderUrl(order) == null && bouquetPhotoUrl(order) != null;
+
 /// Draws a network (or base64 "data:") image, with a loading spinner and a
 /// broken-image fallback so a bad link can never crash the screen.
 Widget proofImage(String url, {BoxFit fit = BoxFit.cover}) {

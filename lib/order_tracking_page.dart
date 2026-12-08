@@ -269,7 +269,9 @@ class _OrderList extends StatelessWidget {
         allowCancel: bucket == OrderBucket.toShip || bucket == OrderBucket.toPay,
         // To Ship and To Receive show the delivery schedule the customer chose
         // at checkout (like Shopee's "estimated delivery" line).
-        showDelivery: bucket == OrderBucket.toShip || bucket == OrderBucket.toDeliver,
+        showDelivery: bucket == OrderBucket.toPay ||
+            bucket == OrderBucket.toShip ||
+            bucket == OrderBucket.toDeliver,
       ),
     );
   }
@@ -649,8 +651,12 @@ class _CompletedCard extends StatelessWidget {
           ),
           Divider(height: 20, color: borderColor),
 
+          // A custom AR bouquet is shown as ONE bouquet with its photo.
+          if (_isBouquetOrder(order))
+            _bouquetSummary(order, primary: primaryText, secondary: secondaryText),
+
           // First two products with their photos (like Shopee's order row).
-          ...items.take(2).map((m) {
+          if (!_isBouquetOrder(order)) ...items.take(2).map((m) {
             final item = Map<String, dynamic>.from(m);
             final qty = _toNum(item['qty'] ?? item['quantity'] ?? 1);
             final price = _toNum(item['price'] ?? 0);
@@ -688,7 +694,7 @@ class _CompletedCard extends StatelessWidget {
               ),
             );
           }),
-          if (items.length > 2)
+          if (!_isBouquetOrder(order) && items.length > 2)
             Text('+ ${items.length - 2} more item(s)',
                 style: TextStyle(fontSize: 11, color: secondaryText)),
 
@@ -941,6 +947,7 @@ class _ReceiptData {
   final List<_ReceiptLine> lines;
   final num subtotal;
   final num deliveryFee;
+  final num labor; // AR bouquet labor (0 for regular orders)
   final num discount;
   final num total;
   final String customer;
@@ -954,12 +961,14 @@ class _ReceiptData {
   final DateTime? placedAt;
   final DateTime? receivedAt;
   final bool isComplete;
+  final String statusLabel; // the badge under "Order Receipt": where the order is right now
 
   const _ReceiptData({
     required this.invoice,
     required this.lines,
     required this.subtotal,
     required this.deliveryFee,
+    required this.labor,
     required this.discount,
     required this.total,
     required this.customer,
@@ -973,6 +982,7 @@ class _ReceiptData {
     required this.placedAt,
     required this.receivedAt,
     required this.isComplete,
+    required this.statusLabel,
   });
 
   factory _ReceiptData.from(String orderId, Map<String, dynamic> o) {
@@ -1004,14 +1014,17 @@ class _ReceiptData {
         break;
       }
     }
+    // AR labor is saved by the server on the order (laborCost); it is part of
+    // the total, so it must not be mistaken for a delivery fee or a discount.
+    final labor = _toNum(o['laborCost'] ?? 0);
     num fee;
     num discount;
     if (knownFee != null) {
       fee = knownFee;
-      final gap = subtotal + fee - total;
+      final gap = subtotal + labor + fee - total;
       discount = gap > 0.009 ? gap : 0;
     } else {
-      final diff = total - subtotal;
+      final diff = total - subtotal - labor;
       fee = diff > 0 ? diff : 0;
       discount = diff < 0 ? -diff : 0;
     }
@@ -1036,11 +1049,36 @@ class _ReceiptData {
         payment = method.toUpperCase();
     }
 
+    // The courier is only printed once the parcel is really on its way (To
+    // Receive) or already delivered / completed. Before that (To Pay / To Ship)
+    // the receipt is still available, just without a courier line.
+    final status = _normalizedStatus(o);
+    final onItsWay = const ['shipped', 'out_for_delivery', 'in_transit'].contains(status);
+    final delivered = const ['confirmed', 'delivered', 'completed'].contains(status);
+    final courierText = (onItsWay || delivered) ? _firstText(o, ['courierName']) : '';
+
+    // What the badge on the receipt says, depending on the order's stage.
+    String statusLabel;
+    if (status == 'cancelled') {
+      statusLabel = 'CANCELLED';
+    } else if (orderIsReceived(o)) {
+      statusLabel = 'COMPLETED';
+    } else if (delivered) {
+      statusLabel = 'DELIVERED • AWAITING YOUR CONFIRMATION';
+    } else if (onItsWay) {
+      statusLabel = 'OUT FOR DELIVERY';
+    } else if (orderBucketFor(o) == OrderBucket.toPay) {
+      statusLabel = method == 'cod' ? 'PAY ON DELIVERY (COD)' : 'AWAITING PAYMENT';
+    } else {
+      statusLabel = 'PREPARING YOUR ORDER';
+    }
+
     return _ReceiptData(
       invoice: _invoiceOf(orderId, o),
       lines: lines,
       subtotal: subtotal,
       deliveryFee: fee,
+      labor: labor,
       discount: discount,
       total: total,
       customer: _firstText(o, ['customer_name', 'customerName', 'recipientName', 'name']),
@@ -1049,11 +1087,12 @@ class _ReceiptData {
       payment: payment,
       paymentStatus: _capitalize(_firstText(o, ['paymentStatus', 'payment_status'])),
       schedule: _scheduleText(o['deliverySchedule']),
-      courier: _firstText(o, ['courierName']),
+      courier: courierText,
       receivedBy: _firstText(o, ['podRecipient']),
       placedAt: _toDate(o['createdAt'] ?? o['created_at'] ?? o['timestamp']),
       receivedAt: _toDate(o['receivedAt']),
       isComplete: orderIsReceived(o),
+      statusLabel: statusLabel,
     );
   }
 
@@ -1075,8 +1114,9 @@ class _ReceiptData {
     }
     b
       ..writeln('------------------------------')
-      ..writeln('Subtotal: ${_money(subtotal)}')
-      ..writeln('Delivery fee: ${_money(deliveryFee)}');
+      ..writeln('Subtotal: ${_money(subtotal)}');
+    if (labor > 0) b.writeln('Labor: ${_money(labor)}');
+    b.writeln('Delivery fee: ${_money(deliveryFee)}');
     if (discount > 0) b.writeln('Discount: -${_money(discount)}');
     b
       ..writeln('TOTAL: ${_money(total)}')
@@ -1107,7 +1147,15 @@ String _slotText(String slot) {
 /// the order carries none, so we never print a schedule we are not sure of.
 String _scheduleText(dynamic s) {
   if (s is! Map) return '';
-  if ((s['mode'] ?? '').toString() != 'scheduled') return 'As soon as possible';
+  if ((s['mode'] ?? '').toString() != 'scheduled') {
+    // ASAP, with the customer's "deliver by" time when they set one.
+    final t = (s['time'] ?? '').toString();
+    final m = RegExp(r'^([01]\d|2[0-3]):([0-5]\d)$').firstMatch(t);
+    if (m == null) return 'As soon as possible';
+    final h = int.parse(m.group(1)!);
+    final h12 = h % 12 == 0 ? 12 : h % 12;
+    return 'As soon as possible, by $h12:${m.group(2)} ${h < 12 ? 'AM' : 'PM'}';
+  }
   final date = DateTime.tryParse((s['date'] ?? '').toString());
   final slot = (s['slot'] ?? '').toString();
   if (date == null) return 'Scheduled';
@@ -1251,7 +1299,7 @@ class _ReceiptSheet extends StatelessWidget {
                           borderRadius: BorderRadius.circular(20),
                         ),
                         child: Text(
-                          r.isComplete ? 'COMPLETED' : 'DELIVERED • AWAITING YOUR CONFIRMATION',
+                          r.statusLabel,
                           style: TextStyle(
                               fontSize: 10,
                               fontWeight: FontWeight.bold,
@@ -1311,6 +1359,7 @@ class _ReceiptSheet extends StatelessWidget {
                       ),
                     _DashedDivider(color: dash),
                     _moneyRow('Subtotal', _money(r.subtotal), muted, strong),
+                    if (r.labor > 0) _moneyRow('Labor', _money(r.labor), muted, strong),
                     _moneyRow('Delivery fee', _money(r.deliveryFee), muted, strong),
                     if (r.discount > 0)
                       _moneyRow('Discount', '-${_money(r.discount)}', muted, Colors.redAccent),
@@ -1600,7 +1649,7 @@ class _OrderCardState extends State<_OrderCard> {
     if (_awaitingReceipt) return 'Delivered';
     final s = _normalizedStatus(data);
     if (s == 'shipped' || s == 'out_for_delivery' || s == 'in_transit') {
-      return 'Out for delivery';
+      return 'In transit';
     }
     return 'Preparing your order';
   }
@@ -1609,7 +1658,13 @@ class _OrderCardState extends State<_OrderCard> {
   /// simply means "delivered".
   String get _statusLabel {
     if (_awaitingReceipt) return 'DELIVERED';
-    return (data['status'] ?? 'pending').toString().toUpperCase();
+    final s = _normalizedStatus(data);
+    // Same word the shop and the rider app use (never the raw OUT_FOR_DELIVERY).
+    if (s == 'shipped' || s == 'out_for_delivery' || s == 'in_transit') {
+      return 'IN TRANSIT';
+    }
+    // Any other status: underscores become spaces (e.g. DELIVERY_FAILED -> DELIVERY FAILED).
+    return (data['status'] ?? 'pending').toString().replaceAll('_', ' ').toUpperCase();
   }
 
   /// An online (GCash / Maya) order that is already paid. Cancelling it would
@@ -1772,9 +1827,16 @@ class _OrderCardState extends State<_OrderCard> {
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              Text('Order #$invoiceId',
-                  style: TextStyle(
-                      fontWeight: FontWeight.bold, fontSize: 13, color: primaryTextColor)),
+              // Expanded = the order number takes only the room the badge leaves,
+              // and shortens with "..." instead of pushing the badge off a narrow screen.
+              Expanded(
+                child: Text('Order #$invoiceId',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                        fontWeight: FontWeight.bold, fontSize: 13, color: primaryTextColor)),
+              ),
+              const SizedBox(width: 8),
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                 decoration: BoxDecoration(
@@ -1797,24 +1859,40 @@ class _OrderCardState extends State<_OrderCard> {
             ],
           ),
           Divider(height: 20, color: borderColor),
-          ...items.take(3).map((item) {
+          // A custom AR bouquet is shown as ONE bouquet with its photo.
+          if (_isBouquetOrder(data))
+            _bouquetSummary(data, primary: primaryTextColor, secondary: secondaryTextColor),
+          if (!_isBouquetOrder(data)) ...items.take(3).map((item) {
             final m = item as Map;
             return Padding(
-              padding: const EdgeInsets.only(bottom: 4),
+              padding: const EdgeInsets.only(bottom: 10),
               child: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                crossAxisAlignment: CrossAxisAlignment.center,
                 children: [
+                  // The product photo: the one saved on the order, or the one in
+                  // the branch inventory (same widget the Completed tab uses).
+                  _ItemPhoto(
+                    image: (m['image'] ?? m['imageUrl'])?.toString(),
+                    productId: (m['id'] ?? m['productId'] ?? '').toString(),
+                    branchId: (m['branchId'] ?? data['branchId'])?.toString(),
+                    isDark: isDark,
+                    size: 56,
+                  ),
+                  const SizedBox(width: 12),
                   Expanded(
                     child: Text('${m['name'] ?? 'Item'} × ${m['qty'] ?? 1}',
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
                         style: TextStyle(fontSize: 13, color: primaryTextColor)),
                   ),
+                  const SizedBox(width: 8),
                   Text('₱${((m['price'] ?? 0) * (m['qty'] ?? 1)).toStringAsFixed(2)}',
                       style: TextStyle(fontSize: 13, color: primaryTextColor)),
                 ],
               ),
             );
           }),
-          if (items.length > 3)
+          if (!_isBouquetOrder(data) && items.length > 3)
             Text('+ ${items.length - 3} more item(s)',
                 style: TextStyle(fontSize: 11, color: secondaryTextColor)),
           // To Ship / To Receive: the delivery the customer picked at checkout.
@@ -1892,7 +1970,8 @@ class _OrderCardState extends State<_OrderCard> {
             ],
           ),
 
-          // Delivered, waiting for the customer: receipt + ORDER RECEIVED.
+          // Delivered, waiting for the customer: only ORDER RECEIVED.
+          // (The receipt is shown on the Completed tab once the order is completed.)
           if (_awaitingReceipt) ...[
             const SizedBox(height: 10),
             Text(
@@ -1900,43 +1979,51 @@ class _OrderCardState extends State<_OrderCard> {
               style: TextStyle(fontSize: 11, color: secondaryTextColor),
             ),
             const SizedBox(height: 10),
-            Row(
-              children: [
-                Expanded(
-                  child: OutlinedButton.icon(
-                    onPressed: () => _showReceipt(context, widget.orderId ?? '', data),
-                    icon: const Icon(Icons.receipt_long_rounded, size: 16),
-                    label: const Text('VIEW RECEIPT'),
-                    style: OutlinedButton.styleFrom(
-                      foregroundColor: isDark ? const Color(0xFFF4B400) : const Color(0xFFB8860B),
-                      side: const BorderSide(color: Color(0xFFF4B400)),
-                      padding: const EdgeInsets.symmetric(vertical: 12),
-                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-                      textStyle: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12),
-                    ),
-                  ),
+            SizedBox(
+              width: double.infinity,
+              child: ElevatedButton(
+                onPressed: _isReceiving ? null : _confirmReceived,
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFFF4B400),
+                  foregroundColor: Colors.black,
+                  elevation: 0,
+                  padding: const EdgeInsets.symmetric(vertical: 12),
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                  textStyle: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12),
                 ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: ElevatedButton(
-                    onPressed: _isReceiving ? null : _confirmReceived,
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: const Color(0xFFF4B400),
-                      foregroundColor: Colors.black,
-                      elevation: 0,
-                      padding: const EdgeInsets.symmetric(vertical: 12),
-                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-                      textStyle: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12),
-                    ),
-                    child: _isReceiving
-                        ? const SizedBox(
-                        width: 16,
-                        height: 16,
-                        child: CircularProgressIndicator(strokeWidth: 2, color: Colors.black))
-                        : const Text('ORDER RECEIVED'),
-                  ),
+                child: _isReceiving
+                    ? const SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(strokeWidth: 2, color: Colors.black))
+                    : const Text('ORDER RECEIVED'),
+              ),
+            ),
+          ],
+
+          // To Pay / To Ship / To Receive: no receipt yet (it only appears once the
+          // order is completed). The customer can still follow the parcel.
+          if (!_awaitingReceipt && !_isCancelled && (widget.orderId ?? '').isNotEmpty) ...[
+            const SizedBox(height: 12),
+            SizedBox(
+              width: double.infinity,
+              child: ElevatedButton.icon(
+                onPressed: () => Navigator.push(
+                  context,
+                  MaterialPageRoute(
+                      builder: (_) => OrderTrackPage(orderId: widget.orderId!)),
                 ),
-              ],
+                icon: const Icon(Icons.local_shipping_outlined, size: 16),
+                label: const FittedBox(fit: BoxFit.scaleDown, child: Text('TRACK ORDER')),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFFF4B400),
+                  foregroundColor: Colors.black,
+                  elevation: 0,
+                  padding: const EdgeInsets.symmetric(vertical: 12),
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                  textStyle: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12),
+                ),
+              ),
             ),
           ],
 
@@ -2098,5 +2185,394 @@ class _RateItemDialogState extends State<_RateItemDialog> {
         );
       }
     }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// CUSTOM AR BOUQUET
+// An order made in the AR builder carries `isCustomBouquet: true` and a
+// `bouquet` map {name, imageUrl, wrapper, flowerCount, flowers[]}. It is shown
+// as ONE bouquet (photo + name + what is inside) instead of loose flowers. The
+// order's items are still the individual flowers, which is what the price and
+// the stock are based on.
+// ---------------------------------------------------------------------------
+bool _isBouquetOrder(Map order) =>
+    order['isCustomBouquet'] == true && order['bouquet'] is Map;
+
+Widget _bouquetSummary(Map order, {required Color primary, required Color? secondary}) {
+  final b = Map<String, dynamic>.from(order['bouquet'] as Map);
+  final img = (b['imageUrl'] ?? '').toString();
+  final flowers = (b['flowers'] is List) ? (b['flowers'] as List).whereType<Map>().toList() : <Map>[];
+  final inside = flowers.map((f) => '${f['qty'] ?? 1}x ${f['name'] ?? 'Flower'}').join(', ');
+  final wrapper = (b['wrapper'] ?? '').toString();
+  return Padding(
+    padding: const EdgeInsets.only(bottom: 4),
+    child: Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        ClipRRect(
+          borderRadius: BorderRadius.circular(12),
+          child: img.isEmpty
+              ? Container(
+            width: 72,
+            height: 72,
+            color: const Color(0xFFFCE4EC),
+            child: const Icon(Icons.local_florist, color: Color(0xFFD9708A)),
+          )
+              : Image.network(img,
+              width: 72,
+              height: 72,
+              fit: BoxFit.cover,
+              errorBuilder: (_, __, ___) => Container(
+                width: 72,
+                height: 72,
+                color: const Color(0xFFFCE4EC),
+                child: const Icon(Icons.local_florist, color: Color(0xFFD9708A)),
+              )),
+        ),
+        const SizedBox(width: 12),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text((b['name'] ?? 'Custom AR Bouquet').toString(),
+                  style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700, color: primary)),
+              const SizedBox(height: 2),
+              Text('${b['flowerCount'] ?? flowers.length} flower(s)'
+                  '${wrapper.isNotEmpty && wrapper != 'None' ? ' - $wrapper wrapper' : ''}',
+                  style: TextStyle(fontSize: 12, color: secondary)),
+              if (inside.isNotEmpty)
+                Text(inside,
+                    maxLines: 3,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 11, color: secondary)),
+            ],
+          ),
+        ),
+      ],
+    ),
+  );
+}
+
+// ---------------------------------------------------------------------------
+// TRACK ORDER (same screen as the website's track_order.php)
+//
+// One live listener on orders/{orderId}. Whenever the shop or the rider changes
+// the order, Firestore pushes the new data and the timeline redraws by itself.
+// The steps follow the real flow: pending -> processing -> prepared ->
+// in transit -> confirmed (delivered).
+// ---------------------------------------------------------------------------
+class OrderTrackPage extends StatelessWidget {
+  final String orderId;
+  const OrderTrackPage({super.key, required this.orderId});
+
+  static const Color _amber = Color(0xFFF4B400);
+  static const List<String> _labels = [
+    'Order Placed',
+    'Preparing',
+    'Prepared',
+    'In Transit',
+    'Delivered',
+  ];
+  static const List<String> _texts = [
+    'Your order has been received and is being processed by our florists.',
+    'Our expert florists are hand-crafting your unique arrangement.',
+    'Your order is ready and waiting to be handed to a rider.',
+    'Your flowers are on the way to the delivery address.',
+    'The order has been successfully delivered. Enjoy your blooms!',
+  ];
+
+  /// How far along the order is: 0 (placed) ... 4 (delivered).
+  static int _rank(String status) {
+    switch (status) {
+      case 'processing':
+        return 1;
+      case 'prepared':
+        return 2;
+      case 'in_transit':
+      case 'shipped':
+      case 'out_for_delivery':
+        return 3;
+      case 'confirmed':
+      case 'delivered':
+      case 'completed':
+        return 4;
+      default:
+        return 0; // pending, paid, anything unknown
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final bg = isDark ? const Color(0xFF121212) : const Color(0xFFFCFAFF);
+    final card = isDark ? const Color(0xFF1E1E1E) : Colors.white;
+    final primary = isDark ? Colors.white : const Color(0xFF363949);
+    final muted = isDark ? Colors.grey[400]! : const Color(0xFF7D8DA1);
+    final shortId = orderId.length > 8 ? orderId.substring(0, 8).toUpperCase() : orderId.toUpperCase();
+
+    return Scaffold(
+      backgroundColor: bg,
+      appBar: AppBar(
+        title: Text('TRACK ORDER',
+            style: GoogleFonts.cormorantGaramond(fontWeight: FontWeight.bold, letterSpacing: 1.2)),
+        centerTitle: true,
+      ),
+      body: StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
+        stream: FirebaseFirestore.instance.collection('orders').doc(orderId).snapshots(),
+        builder: (context, snap) {
+          if (snap.hasError) {
+            return _message('This order is not available for your account.', muted);
+          }
+          if (!snap.hasData) {
+            return const Center(child: CircularProgressIndicator(color: _amber));
+          }
+          final doc = snap.data!;
+          if (!doc.exists) return _message('We could not find this order.', muted);
+
+          final o = doc.data() ?? <String, dynamic>{};
+          final status = _normalizedStatus(o);
+          final cancelled = status == 'cancelled';
+          final rank = _rank(status);
+          final name = (o['customer_name'] ?? o['customerName'] ?? o['recipientName'] ?? 'Valued Customer').toString();
+          final address = (o['address'] ?? o['deliveryAddress'] ?? 'No address provided').toString();
+          final total = _toNum(o['total_price'] ?? o['totalAmount']).toDouble();
+          final placed = _toDate(o['createdAt']) ?? _toDate(o['timestamp']);
+          final schedule = _scheduleText(o['deliverySchedule']);
+          final tracking = (o['trackingNumber'] ?? '').toString();
+          final badge = cancelled ? 'CANCELLED' : _labels[rank].toUpperCase();
+
+          return SingleChildScrollView(
+            padding: const EdgeInsets.all(16),
+            child: Container(
+              padding: const EdgeInsets.all(20),
+              decoration: BoxDecoration(
+                color: card,
+                borderRadius: BorderRadius.circular(24),
+                border: Border.all(color: isDark ? Colors.white12 : Colors.black12),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('ORDER #$shortId',
+                      style: TextStyle(fontSize: 11, fontWeight: FontWeight.w800, letterSpacing: 1.2, color: muted)),
+                  const SizedBox(height: 14),
+                  // Customer + status. Wrap = the badge drops under the name on a narrow phone.
+                  Wrap(
+                    spacing: 12,
+                    runSpacing: 10,
+                    alignment: WrapAlignment.spaceBetween,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 220),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text('CUSTOMER NAME',
+                                style: TextStyle(fontSize: 10, fontWeight: FontWeight.w800, letterSpacing: 1, color: muted)),
+                            const SizedBox(height: 4),
+                            Text(name,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(fontSize: 17, fontWeight: FontWeight.w900, color: primary)),
+                          ],
+                        ),
+                      ),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+                        decoration: BoxDecoration(
+                          color: cancelled ? Colors.grey.withOpacity(0.2) : _amber.withOpacity(isDark ? 0.2 : 0.14),
+                          borderRadius: BorderRadius.circular(30),
+                        ),
+                        child: Text(badge,
+                            style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w800,
+                                letterSpacing: 0.8,
+                                color: cancelled ? muted : (isDark ? _amber : const Color(0xFFB8860B)))),
+                      ),
+                    ],
+                  ),
+                  const Divider(height: 28),
+                  _infoBox('DELIVERY ADDRESS', address, isDark, primary, muted),
+                  const SizedBox(height: 10),
+                  _infoBox('ORDER TOTAL', '₱${total.toStringAsFixed(2)}', isDark, primary, muted,
+                      valueColor: const Color(0xFF16A34A), big: true),
+                  if (tracking.isNotEmpty) ...[
+                    const SizedBox(height: 10),
+                    _infoBox('TRACKING NO.', tracking, isDark, primary, muted),
+                  ],
+                  const SizedBox(height: 22),
+                  if (cancelled)
+                    Center(
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 20),
+                        child: Text('This order was cancelled.',
+                            style: TextStyle(fontWeight: FontWeight.w700, color: muted)),
+                      ),
+                    )
+                  else
+                    for (int i = 0; i < _labels.length; i++)
+                      _step(
+                        label: _labels[i],
+                        text: _texts[i],
+                        active: rank >= i,
+                        // The line under a step turns yellow only once the order has
+                        // moved on to the NEXT step (so it fills downwards).
+                        lineFilled: rank > i,
+                        last: i == _labels.length - 1,
+                        date: i == 0 && placed != null
+                            ? DateFormat('MMM d, yyyy, h:mm a').format(placed)
+                            : null,
+                        // The customer's chosen delivery sits on the delivery step.
+                        extra: (i == 3 && schedule.isNotEmpty) ? 'Your chosen delivery: $schedule' : null,
+                        primary: primary,
+                        muted: muted,
+                        isDark: isDark,
+                      ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _message(String text, Color muted) => Center(
+    child: Padding(
+      padding: const EdgeInsets.all(28),
+      child: Text(text,
+          textAlign: TextAlign.center,
+          style: TextStyle(fontWeight: FontWeight.w700, color: muted)),
+    ),
+  );
+
+  Widget _infoBox(String title, String value, bool isDark, Color primary, Color muted,
+      {Color? valueColor, bool big = false}) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: isDark ? Colors.white.withOpacity(0.04) : const Color(0xFFFCFAFF),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: isDark ? Colors.white10 : Colors.black12),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(title, style: TextStyle(fontSize: 10, fontWeight: FontWeight.w800, letterSpacing: 1, color: muted)),
+          const SizedBox(height: 6),
+          Text(value,
+              style: TextStyle(
+                  fontSize: big ? 20 : 13,
+                  fontWeight: big ? FontWeight.w900 : FontWeight.w700,
+                  height: 1.4,
+                  color: valueColor ?? primary)),
+        ],
+      ),
+    );
+  }
+
+  /// One row of the timeline: a dot + the line down to the next step + the text.
+  Widget _step({
+    required String label,
+    required String text,
+    required bool active,
+    required bool lineFilled,
+    required bool last,
+    String? date,
+    String? extra,
+    required Color primary,
+    required Color muted,
+    required bool isDark,
+  }) {
+    final trackColor = isDark ? Colors.white24 : const Color(0xFFE5E7EB);
+    final dotColor = active ? _amber : trackColor;
+    return IntrinsicHeight(
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          SizedBox(
+            width: 28,
+            child: Column(
+              children: [
+                // The dot fades to yellow when this step becomes the current one.
+                AnimatedContainer(
+                  duration: const Duration(milliseconds: 400),
+                  width: 16,
+                  height: 16,
+                  margin: const EdgeInsets.only(top: 3),
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: active ? _amber : Colors.transparent,
+                    border: Border.all(color: dotColor, width: 3),
+                  ),
+                ),
+                // The line to the next step: a grey track with a yellow fill on top.
+                // The fill grows from the top down (0 -> 100%) when the order moves
+                // to the next step. TweenAnimationBuilder has no start value, so on
+                // first open it just shows the current state and only animates on a change.
+                if (!last)
+                  Expanded(
+                    child: SizedBox(
+                      width: 3,
+                      child: TweenAnimationBuilder<double>(
+                        tween: Tween<double>(end: lineFilled ? 1.0 : 0.0),
+                        duration: const Duration(milliseconds: 700),
+                        curve: Curves.easeInOut,
+                        builder: (context, v, _) => Stack(
+                          children: [
+                            Positioned.fill(child: ColoredBox(color: trackColor)),
+                            // Transform.scale squashes the yellow bar to v of its height
+                            // from the top. (It does not change the layout size, which a
+                            // FractionallySizedBox of 0 did - that crashed the IntrinsicHeight
+                            // around each timeline row and blanked the screen.)
+                            Positioned.fill(
+                              child: Transform(
+                                alignment: Alignment.topCenter,
+                                transform: Matrix4.diagonal3Values(1.0, v, 1.0),
+                                child: const ColoredBox(color: _amber),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          Expanded(
+            child: Padding(
+              padding: EdgeInsets.only(bottom: last ? 0 : 22),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(label.toUpperCase(),
+                      style: TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w900,
+                          letterSpacing: 0.5,
+                          color: active ? (isDark ? _amber : const Color(0xFFB8860B)) : primary)),
+                  const SizedBox(height: 4),
+                  Text(text, style: TextStyle(fontSize: 12, height: 1.5, color: muted)),
+                  if (active && date != null) ...[
+                    const SizedBox(height: 4),
+                    Text(date.toUpperCase(),
+                        style: TextStyle(fontSize: 10, fontWeight: FontWeight.w800, letterSpacing: 0.8, color: muted)),
+                  ],
+                  if (extra != null) ...[
+                    const SizedBox(height: 6),
+                    Text(extra, style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: primary)),
+                  ],
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
   }
 }

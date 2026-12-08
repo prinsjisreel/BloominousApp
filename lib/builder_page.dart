@@ -1,3 +1,4 @@
+import 'dart:async'; // Completer: waits for the bouquet photo
 import 'dart:convert'; // jsonEncode / base64Encode: how models travel to the 3D scene
 import 'dart:typed_data'; // Uint8List: raw bytes of a .glb file
 import 'dart:ui'; // Added for Glassmorphism blur effects
@@ -12,7 +13,9 @@ import 'package:webview_flutter/webview_flutter.dart'; // the 3D scene lives in 
 import 'inventory_data.dart';
 import 'payment_service.dart';
 import 'delivery_details_page.dart';
+import 'image_upload_service.dart'; // uploads the bouquet photo
 import 'auth_page.dart';
+import 'ar_labor.dart'; // the owner's labor cost rules (settings/labor_config)
 
 // ---------------------------------------------------------------------------
 // BLOOMINOUS AR PALETTE
@@ -62,6 +65,10 @@ class BuilderPage extends StatefulWidget {
 class _BuilderPageState extends State<BuilderPage> {
   final List<Map<String, dynamic>> _selectedItems = [];
 
+  // The owner's labor rules, kept live. null = none saved yet (no labor).
+  Map<String, dynamic>? _laborConfig;
+  StreamSubscription<Map<String, dynamic>?>? _laborSub;
+
   // The search box above the flower list (was the unused "AI generator" box).
   final TextEditingController _searchController = TextEditingController();
   String _searchQuery = '';
@@ -72,9 +79,8 @@ class _BuilderPageState extends State<BuilderPage> {
   String _paymentMethod = 'paymongo';
   bool _isMenuOpen = true;
   bool _showPanel = true;
-  bool _isSearchMinimized = false;
-  bool _isFlowersMinimized = false;
-  bool _isSummaryMinimized = true;
+  bool _sheetExpanded = false; // the phone sheet can be pulled up to show more flowers
+  int _sheetTab = 0; // phone bottom sheet: 0 = flowers, 1 = wrapper colour, 2 = total
   bool _isArEnabled = true; // Added AR Toggle state
   bool _showWrapper = true; // Added showWrapper state variable
   String? _manualModelSelection;
@@ -105,6 +111,8 @@ class _BuilderPageState extends State<BuilderPage> {
   final Set<String> _sentModels = {}; // models the scene already has
   final Set<String> _failedModels = {}; // models that could not be loaded
   final Map<String, Future<void>> _modelJobs = {}; // one download + send per model
+  Completer<Uint8List?>? _shotCompleter; // waits for the photo of the bouquet
+  bool _preparingOrder = false; // true while the photo is taken + uploaded
   final Set<String> _knownSources = {}; // models of the flowers in the list
   bool _prefetching = false; // the background pre-loader is running
   final Set<String> _loadingModels = {}; // server models the page is fetching right now
@@ -169,12 +177,18 @@ class _BuilderPageState extends State<BuilderPage> {
         0.0, (sum, item) => sum + (item['price'] ?? 0.0));
   }
 
-  double get _customizationCost {
-    return _selectedItems.isEmpty ? 0.0 : 300.0; // Base wrapping fee
-  }
+  // NOTE: there is no separate "wrapping" charge any more. The wrapper is part of
+  // the owner's LABOR cost (see _laborCost below), so charging it here as well would
+  // make the customer pay for the wrapper twice.
+
+  // Labor for this bouquet: decided by the owner's rules from the FLOWERS total.
+  // The server works out the same number again, and that one is what is charged.
+  ArLaborResult get _labor => ArLabor.compute(_laborConfig, _subtotal);
+
+  double get _laborCost => _selectedItems.isEmpty ? 0.0 : _labor.laborCost;
 
   double get _total {
-    return _subtotal + _customizationCost;
+    return _subtotal + _laborCost; // flowers + labor (labor already covers the wrapper)
   }
 
   String _getCurrentModel() {
@@ -193,7 +207,8 @@ class _BuilderPageState extends State<BuilderPage> {
     return _modelMapping[name] ?? _modelMapping['Red Rose']!;
   }
 
-  void _initiateCheckout() {
+  void _initiateCheckout() async {
+    if (_preparingOrder) return; // a second tap while the photo is being made
     if (_selectedItems.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(content: Text('Add some flowers first!')));
@@ -225,21 +240,75 @@ class _BuilderPageState extends State<BuilderPage> {
       return;
     }
 
+    // 1) One line per flower TYPE with its quantity (3 roses = one line, qty 3),
+    //    so the order is priced by quantity and is not a pile of single stems.
+    final Map<String, Map<String, dynamic>> grouped = {};
+    for (final item in _selectedItems) {
+      final key = (item['id'] ?? item['name']).toString();
+      if (grouped.containsKey(key)) {
+        grouped[key]!['qty'] = (grouped[key]!['qty'] as int) + 1;
+      } else {
+        grouped[key] = {...item, 'qty': 1};
+      }
+    }
+
+    // 2) A photo of the finished bouquet, so the order is ONE bouquet to the
+    //    shop, the rider and the customer.
+    setState(() => _preparingOrder = true);
+    final String? photoUrl = await _makeBouquetPhoto();
+    if (!mounted) return;
+    setState(() => _preparingOrder = false);
+    if (photoUrl == null) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+        content: Text(
+            'Could not save a photo of your bouquet. The order will still show it as a bouquet.'),
+        duration: Duration(seconds: 3),
+      ));
+    }
+
     Navigator.push(
       context,
       MaterialPageRoute(
         builder: (context) => DeliveryDetailsPage(
-          cartItems: _selectedItems
-              .map((item) => {
-            ...item,
-            'qty': 1,
-          })
-              .toList(),
+          cartItems: grouped.values.toList(),
           cartTotal: _total,
           occasion: 'Custom AR Bouquet',
+          bouquet: {
+            'name': 'Custom AR Bouquet',
+            if (photoUrl != null) 'imageUrl': photoUrl,
+            'wrapper': _showWrapper ? _wrapSwatch.name : 'None',
+          },
         ),
       ),
     );
+  }
+
+  // Takes the photo of the 3D bouquet, uploads it, and returns its link
+  // (null if anything fails: the order can still go through without it).
+  Future<String?> _makeBouquetPhoto() async {
+    try {
+      final Uint8List? jpg = await _captureBouquetImage();
+      if (jpg == null) return null;
+      final String uid = FirebaseAuth.instance.currentUser?.uid ?? 'guest';
+      final result = await ImageUploadService.uploadBytes(
+        bytes: jpg,
+        storagePath: 'bouquets/$uid/${DateTime.now().millisecondsSinceEpoch}.jpg',
+        cloudinaryFolder: 'bloom/bouquets',
+      );
+      return result.url;
+    } catch (e) {
+      debugPrint('Bouquet photo failed: $e');
+      return null;
+    }
+  }
+
+  // Asks the 3D page for a JPG of the bouquet as it looks right now.
+  Future<Uint8List?> _captureBouquetImage() async {
+    if (!_sceneReady) return null;
+    _shotCompleter = Completer<Uint8List?>();
+    await _runJs('bloomCapture()');
+    return _shotCompleter!.future
+        .timeout(const Duration(seconds: 8), onTimeout: () => null);
   }
 
   @override
@@ -247,6 +316,11 @@ class _BuilderPageState extends State<BuilderPage> {
     super.initState();
     InventoryData.seedInventoryIfEmpty();
     _inventoryStream = _buildInventoryStream();
+    // Listen to the owner's labor rules; redraw whenever they change.
+    _laborSub = ArLabor.watch().listen((config) {
+      if (!mounted) return;
+      setState(() => _laborConfig = config);
+    });
     _initializeCamera();
     _initScene();
   }
@@ -361,6 +435,7 @@ class _BuilderPageState extends State<BuilderPage> {
 
   @override
   void dispose() {
+    _laborSub?.cancel();
     _cameraController?.dispose();
     _searchController.dispose();
     super.dispose();
@@ -414,6 +489,15 @@ class _BuilderPageState extends State<BuilderPage> {
       _failedModels.add(src);
       if (mounted) setState(() => _loadingModels.remove(src));
       _syncScene(); // refresh the "no 3D model" note
+    } else if (msg.startsWith('shot:')) {
+      // The photo of the bouquet, as base64 text (see bloomCapture in the page).
+      try {
+        _shotCompleter?.complete(base64Decode(msg.substring('shot:'.length)));
+      } catch (_) {
+        _shotCompleter?.complete(null);
+      }
+    } else if (msg == 'shot-error') {
+      _shotCompleter?.complete(null);
     } else if (msg.startsWith('info:')) {
       // Measurements the page took (wrapper size, flower head size): handy for tuning.
       debugPrint('3D scene $msg');
@@ -711,6 +795,16 @@ class _BuilderPageState extends State<BuilderPage> {
     // because this Scaffold has resizeToAvoidBottomInset: false.
     final double bottomInset = MediaQuery.of(context).viewPadding.bottom;
     final Color topBarText = _isArEnabled ? Colors.white70 : _kRoseDeep;
+    // On a phone the panels become a BOTTOM SHEET, so the bouquet stays big and fully visible above it.
+    // On a tablet / wide screen they stay on the right side like before.
+    final bool sheet = narrow;
+    final bool panelOpen = _isMenuOpen && _showPanel;
+    final double screenH = MediaQuery.of(context).size.height;
+    // The sheet is 44% of the screen (62% when pulled up), but always leaves at least 190 px
+    // for the bouquet above it, so it also works on small and short screens.
+    final double wantH = screenH * (_sheetExpanded ? 0.62 : 0.44);
+    final double maxH = screenH - 84 - 20 - 190 - bottomInset;
+    final double sheetH = wantH.clamp(220.0, maxH < 220.0 ? 220.0 : maxH).toDouble();
 
     return Scaffold(
       // The keyboard slides OVER the screen instead of squashing the panels.
@@ -723,15 +817,33 @@ class _BuilderPageState extends State<BuilderPage> {
           // 1. THE 3D BOUQUET: wrapper + flowers in ONE scene. Drag sideways on
           // it to turn the whole bouquet 360 degrees (it also spins slowly by itself).
           Positioned(
-            top: 100, // Pushed down to clear the top logo bar
-            bottom: 100 + bottomInset, // Pushed up to clear AR toggles + system bar
-            left: 16,
-            // Dynamically adjust right padding based on device width and panel state to prevent squishing
-            right: _isMenuOpen && _showPanel ? (narrow ? 300 : 370) : 16,
+            top: 84, // clears the logo bar
+            // Phone: the bouquet sits ABOVE the bottom sheet. Wide screen: it sits LEFT of the side panel.
+            bottom: (sheet && panelOpen ? sheetH + 20 : 16) + bottomInset,
+            left: narrow ? 56 : 80, // clears the left sidebar
+            right: (!sheet && panelOpen) ? 370 : 12,
             child: Stack(
               children: [
                 Positioned.fill(child: WebViewWidget(controller: _web)),
                 if (_selectedItems.isEmpty) IgnorePointer(child: _buildEmptyHint()),
+                // Shown while the photo of the bouquet is taken and uploaded.
+                if (_preparingOrder)
+                  Positioned.fill(
+                    child: Container(
+                      color: Colors.black38,
+                      alignment: Alignment.center,
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const CircularProgressIndicator(color: _kAmber),
+                          const SizedBox(height: 12),
+                          Text('Taking a photo of your bouquet...',
+                              style: GoogleFonts.inter(
+                                  color: Colors.white, fontSize: 13)),
+                        ],
+                      ),
+                    ),
+                  ),
                 // Small status line: loading, or what could not be loaded.
                 Positioned(
                   left: 0,
@@ -781,9 +893,11 @@ class _BuilderPageState extends State<BuilderPage> {
                       ),
                     ],
                   ),
-                  if (!narrow)
-                    Row(
-                      children: [
+                  Row(
+                    children: [
+                      _buildArChip(), // AR on/off lives up here, out of the way of the colour choices
+                      if (!narrow) ...[
+                        const SizedBox(width: 16),
                         Icon(Icons.chat_bubble_outline,
                             color: topBarText, size: 16),
                         const SizedBox(width: 8),
@@ -791,7 +905,8 @@ class _BuilderPageState extends State<BuilderPage> {
                             style: GoogleFonts.inter(
                                 color: topBarText, fontSize: 11)),
                       ],
-                    ),
+                    ],
+                  ),
                 ],
               ),
             ),
@@ -814,11 +929,25 @@ class _BuilderPageState extends State<BuilderPage> {
                       _buildSidebarIcon(Icons.close,
                           isAction: true, onTap: () => Navigator.pop(context)),
                       const Spacer(),
-                      _buildSidebarIcon(Icons.visibility_off_outlined,
-                          onTap: () => setState(() => _showPanel = !_showPanel)),
-                      _buildSidebarIcon(Icons.settings_outlined),
-                      _buildSidebarIcon(Icons.layers_outlined),
-                      _buildSidebarIcon(Icons.share_outlined),
+                      // Show / hide the flower + colour panels.
+                      _buildSidebarAction(
+                        icon: _showPanel
+                            ? Icons.tune
+                            : Icons.visibility_off_outlined,
+                        tooltip: 'Show / hide the panels',
+                        active: _showPanel,
+                        onTap: () => setState(() => _showPanel = !_showPanel),
+                      ),
+                      // Wrapper paper on / off (off = see the flowers alone).
+                      _buildSidebarAction(
+                        icon: Icons.layers_outlined,
+                        tooltip: 'Wrapper on / off',
+                        active: _showWrapper,
+                        onTap: () {
+                          setState(() => _showWrapper = !_showWrapper);
+                          _applyWrapperVisibility();
+                        },
+                      ),
                       SizedBox(height: 30 + bottomInset),
                     ],
                   ),
@@ -828,118 +957,346 @@ class _BuilderPageState extends State<BuilderPage> {
           ),
 
           // 4. FLOATING PANELS (Right Side - More compact on mobile)
-          if (_isMenuOpen && _showPanel)
+          if (panelOpen)
             Positioned(
-              right: narrow ? 10 : 20,
-              top: 80,
-              bottom: 20 + bottomInset,
-              width: narrow ? 280 : 350,
-              child: Column(
-                children: [
-                  _buildSearchSection(),
-                  const SizedBox(height: 12),
-                  Expanded(child: _buildFlowerSelection()),
-                  if (_showWrapper && _wrapperModel != null) ...[
-                    const SizedBox(height: 12),
-                    _buildWrapperColorSection(),
-                  ],
-                  const SizedBox(height: 12),
-                  _buildSummaryPanel(),
-                ],
-              ),
+              right: narrow ? 8 : 20,
+              top: sheet ? null : (screenH < 500 ? 56 : 80),
+              bottom: (sheet ? 8 : 20) + bottomInset,
+              // Phone: a bottom sheet next to the sidebar. Wide / landscape: a 350 px panel on the right.
+              left: sheet ? 56 : null,
+              width: sheet ? null : 350,
+              height: sheet ? sheetH : null,
+              child: _buildPhoneSheet(),
             ),
 
-          // 5. AR TRACKING INDICATOR & TOGGLE
-          Positioned(
-            bottom: 120 + bottomInset,
-            left: narrow ? 60 : 90,
-            child: GestureDetector(
-              onTap: () => setState(() => _isArEnabled = !_isArEnabled),
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(25),
-                child: BackdropFilter(
-                  filter: ImageFilter.blur(sigmaX: 8, sigmaY: 8),
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-                    decoration: BoxDecoration(
-                      color: _isArEnabled
-                          ? Colors.black.withOpacity(0.4)
-                          : Colors.white.withOpacity(0.7),
-                      borderRadius: BorderRadius.circular(25),
-                      border: Border.all(
-                          color: _isArEnabled
-                              ? Colors.greenAccent
-                              : _kRose.withOpacity(0.4),
-                          width: 1.5),
-                    ),
-                    child: Row(
-                      children: [
-                        Container(
-                          width: 12,
-                          height: 12,
-                          decoration: BoxDecoration(
-                            color: _isArEnabled
-                                ? const Color(0xFF4CAF50)
-                                : Colors.grey[600],
-                            shape: BoxShape.circle,
-                            boxShadow: [
-                              if (_isArEnabled)
-                                BoxShadow(
-                                    color: Colors.greenAccent.withOpacity(0.8),
-                                    blurRadius: 8,
-                                    spreadRadius: 2)
-                            ],
-                          ),
-                        ),
-                        const SizedBox(width: 10),
-                        Text(
-                          _isArEnabled ? 'AR IS ON' : 'AR IS OFF',
-                          style: TextStyle(
-                              color: _isArEnabled ? Colors.white : _kRoseDeep,
-                              fontSize: 12,
-                              fontWeight: FontWeight.bold,
-                              letterSpacing: 0.5),
-                        ),
-                      ],
-                    ),
-                  ),
+        ],
+      ),
+    );
+  }
+
+  // ---------------------------------------------------------------------
+  // BOTTOM SHEET (phone) / SIDE PANEL (wide screens)
+  // One panel with three tabs (Flowers / Wrapper / Total) instead of four stacked
+  // panels. Only the tab you are using is shown, so nothing is squeezed or covered
+  // and the bouquet stays big above it.
+  // ---------------------------------------------------------------------
+  Widget _buildPhoneSheet() {
+    return _buildAestheticPanel(
+      child: Column(
+        children: [
+          // The grab bar on top of the sheet. Tap it (or drag it up / down) to make the sheet
+          // taller, so more flowers are visible, or shorter, so the bouquet is bigger.
+          GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: () => setState(() => _sheetExpanded = !_sheetExpanded),
+            onVerticalDragEnd: (d) {
+              final double v = d.primaryVelocity ?? 0;
+              if (v < -80) setState(() => _sheetExpanded = true);
+              if (v > 80) setState(() => _sheetExpanded = false);
+            },
+            child: Padding(
+              padding: const EdgeInsets.only(bottom: 8, top: 2),
+              child: Container(
+                width: 40,
+                height: 5,
+                decoration: BoxDecoration(
+                  color: _kRose.withOpacity(0.3),
+                  borderRadius: BorderRadius.circular(3),
                 ),
               ),
             ),
           ),
+          _buildSheetTabs(),
+          const SizedBox(height: 10),
+          Expanded(child: _buildSheetBody()),
+        ],
+      ),
+    );
+  }
 
-          // 6. TOGGLE INTERFACE BUTTON
-          Positioned(
-            bottom: 180 + bottomInset,
-            right: _isMenuOpen && _showPanel ? (narrow ? 300 : 380) : 20,
-            child: FloatingActionButton.small(
-              heroTag: 'toggle_ui',
-              backgroundColor: Colors.white.withOpacity(0.95),
-              tooltip: 'Show / hide the panels',
-              onPressed: () => setState(() => _showPanel = !_showPanel),
-              child: Icon(_showPanel ? Icons.visibility_off : Icons.visibility,
-                  color: _kAmber),
+  // The three tab buttons. The open one is filled amber.
+  Widget _buildSheetTabs() {
+    final int stems = _selectedItems.length;
+
+    Widget tab(int index, IconData icon, String label) {
+      final bool on = _sheetTab == index;
+      return Expanded(
+        child: GestureDetector(
+          onTap: () => setState(() => _sheetTab = index),
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 200),
+            padding: const EdgeInsets.symmetric(vertical: 9, horizontal: 6),
+            decoration: BoxDecoration(
+              color: on ? _kAmber : Colors.white.withOpacity(0.75),
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(
+                  color: on ? _kAmber : _kRose.withOpacity(0.2), width: 1),
+            ),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Icon(icon, size: 14, color: on ? Colors.white : _kRoseDeep),
+                const SizedBox(width: 5),
+                Flexible(
+                  child: Text(
+                    label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: GoogleFonts.inter(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                        color: on ? Colors.white : _kRoseDeep),
+                  ),
+                ),
+              ],
             ),
           ),
+        ),
+      );
+    }
 
-          // 7. TOGGLE WRAPPER COVER BUTTON
-          Positioned(
-            bottom: 240 + bottomInset,
-            right: _isMenuOpen && _showPanel ? (narrow ? 300 : 380) : 20,
-            child: FloatingActionButton.small(
-              heroTag: 'toggle_wrapper',
-              backgroundColor:
-              _showWrapper ? _kAmber : Colors.white.withOpacity(0.95),
+    return Row(
+      children: [
+        tab(0, Icons.local_florist, stems == 0 ? 'Flowers' : 'Flowers · $stems'),
+        const SizedBox(width: 6),
+        tab(1, Icons.palette_outlined, 'Wrapper'),
+        const SizedBox(width: 6),
+        tab(2, Icons.receipt_long_outlined, '₱${_total.toStringAsFixed(0)}'),
+      ],
+    );
+  }
+
+  // What the open tab shows.
+  Widget _buildSheetBody() {
+    switch (_sheetTab) {
+      case 1:
+        return _buildWrapperTab();
+      case 2:
+        return _buildTotalTab();
+      default:
+        return Column(
+          children: [
+            _buildSearchField(),
+            const SizedBox(height: 8),
+            Expanded(child: _buildFlowerList(compact: true)),
+          ],
+        );
+    }
+  }
+
+  // Tab 2: every wrapper colour, big and easy to tap, with its name.
+  Widget _buildWrapperTab() {
+    if (!_showWrapper) {
+      return Center(
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            const Icon(Icons.layers_clear_outlined, color: _kRose, size: 28),
+            const SizedBox(height: 8),
+            Text('The wrapper is hidden',
+                style: GoogleFonts.inter(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: _kRoseDeep)),
+            TextButton(
               onPressed: () {
-                setState(() => _showWrapper = !_showWrapper);
+                setState(() => _showWrapper = true);
                 _applyWrapperVisibility();
               },
-              tooltip: 'Toggle Wrapper Cover',
-              child: Icon(Icons.layers_clear_outlined,
-                  color: _showWrapper ? Colors.white : _kAmber),
+              child: const Text('Show the wrapper',
+                  style: TextStyle(fontSize: 12, color: _kAmberDeep)),
+            ),
+          ],
+        ),
+      );
+    }
+    return SingleChildScrollView(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Text('WRAPPER COLOUR',
+                  style: GoogleFonts.inter(
+                      fontSize: 10,
+                      fontWeight: FontWeight.bold,
+                      color: _kRoseDeep,
+                      letterSpacing: 1.5)),
+              const Spacer(),
+              Text(_wrapSwatch.name,
+                  style: GoogleFonts.inter(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                      color: _kAmberDeep)),
+            ],
+          ),
+          const SizedBox(height: 14),
+          Wrap(
+            runSpacing: 14,
+            children: _kWrapSwatches.map(_buildWrapSwatch).toList(),
+          ),
+        ],
+      ),
+    );
+  }
+
+  // Tab 3: the price breakdown and the checkout button.
+  Widget _buildTotalTab() {
+    final int stems = _selectedItems.length;
+    return SingleChildScrollView(
+      child: Column(
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('TOTAL',
+                        style: GoogleFonts.inter(
+                            fontSize: 10,
+                            fontWeight: FontWeight.bold,
+                            color: _kRoseDeep,
+                            letterSpacing: 1.5)),
+                    Text(
+                        stems == 0
+                            ? 'Your bouquet is empty'
+                            : '$stems ${stems == 1 ? 'stem' : 'stems'}',
+                        style: GoogleFonts.inter(
+                            fontSize: 10, color: Colors.grey[600])),
+                  ],
+                ),
+              ),
+              Text('₱${_total.toStringAsFixed(2)}',
+                  style: GoogleFonts.cormorantGaramond(
+                      fontWeight: FontWeight.bold,
+                      fontSize: 26,
+                      color: _kAmberDeep)),
+            ],
+          ),
+          const SizedBox(height: 10),
+          _buildSummaryLine('Flowers', _subtotal),
+          if (_laborCost > 0)
+            _buildSummaryLine(
+                _labor.season == null ? 'Labor' : 'Labor (${_labor.season})', _laborCost),
+          const SizedBox(height: 10),
+          SizedBox(
+            width: double.infinity,
+            child: ElevatedButton.icon(
+              onPressed: _initiateCheckout,
+              icon: const Icon(Icons.shopping_bag_outlined, size: 18),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: _kAmber,
+                foregroundColor: Colors.white,
+                elevation: 0,
+                padding: const EdgeInsets.symmetric(vertical: 12),
+                shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(14)),
+              ),
+              label: const Text('CHECKOUT',
+                  style: TextStyle(
+                      fontWeight: FontWeight.bold, letterSpacing: 1.1)),
             ),
           ),
         ],
+      ),
+    );
+  }
+
+  // The small "AR IS ON / AR IS OFF" pill in the top bar. Tap it to switch the camera
+  // background on or off. It used to sit at the bottom and cover the wrapper colours.
+  Widget _buildArChip() {
+    return GestureDetector(
+      onTap: () => setState(() => _isArEnabled = !_isArEnabled),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(20),
+        child: BackdropFilter(
+          filter: ImageFilter.blur(sigmaX: 8, sigmaY: 8),
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 200),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+            decoration: BoxDecoration(
+              color: _isArEnabled
+                  ? Colors.black.withOpacity(0.4)
+                  : Colors.white.withOpacity(0.75),
+              borderRadius: BorderRadius.circular(20),
+              border: Border.all(
+                  color: _isArEnabled
+                      ? Colors.greenAccent.withOpacity(0.9)
+                      : _kRose.withOpacity(0.4),
+                  width: 1.2),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  width: 9,
+                  height: 9,
+                  decoration: BoxDecoration(
+                    color: _isArEnabled
+                        ? const Color(0xFF4CAF50)
+                        : Colors.grey[600],
+                    shape: BoxShape.circle,
+                    boxShadow: [
+                      if (_isArEnabled)
+                        BoxShadow(
+                            color: Colors.greenAccent.withOpacity(0.8),
+                            blurRadius: 6,
+                            spreadRadius: 1)
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 7),
+                Text(
+                  _isArEnabled ? 'AR ON' : 'AR OFF',
+                  style: GoogleFonts.inter(
+                      color: _isArEnabled ? Colors.white : _kRoseDeep,
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: 0.6),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  // A rounded sidebar button that lights up amber while its feature is ON.
+  Widget _buildSidebarAction({
+    required IconData icon,
+    required String tooltip,
+    required bool active,
+    required VoidCallback onTap,
+  }) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 7),
+      child: Tooltip(
+        message: tooltip,
+        child: GestureDetector(
+          onTap: onTap,
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 200),
+            width: 38,
+            height: 38,
+            decoration: BoxDecoration(
+              color: active ? _kAmber : Colors.white.withOpacity(0.14),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(
+                  color: active ? _kAmber : Colors.white24, width: 1),
+              boxShadow: active
+                  ? [
+                      BoxShadow(
+                          color: _kAmber.withOpacity(0.35),
+                          blurRadius: 10,
+                          offset: const Offset(0, 3))
+                    ]
+                  : null,
+            ),
+            child: Icon(icon, color: Colors.white, size: 20),
+          ),
+        ),
       ),
     );
   }
@@ -962,41 +1319,8 @@ class _BuilderPageState extends State<BuilderPage> {
   }
 
   // The search box. Typing here filters the flower list below it live.
-  Widget _buildSearchSection() {
-    return _buildAestheticPanel(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Row(
-                children: [
-                  const Icon(Icons.search, size: 14, color: _kAmberDeep),
-                  const SizedBox(width: 6),
-                  Text(
-                    'FIND A FLOWER',
-                    style: GoogleFonts.inter(
-                        fontSize: 10,
-                        fontWeight: FontWeight.bold,
-                        color: _kRoseDeep,
-                        letterSpacing: 1.5),
-                  ),
-                ],
-              ),
-              IconButton(
-                icon: Icon(_isSearchMinimized ? Icons.add : Icons.remove,
-                    size: 14, color: _kRoseDeep),
-                padding: EdgeInsets.zero,
-                constraints: const BoxConstraints(),
-                onPressed: () =>
-                    setState(() => _isSearchMinimized = !_isSearchMinimized),
-              ),
-            ],
-          ),
-          if (!_isSearchMinimized) ...[
-            const SizedBox(height: 10),
-            TextField(
+  Widget _buildSearchField() {
+    return TextField(
               controller: _searchController,
               textInputAction: TextInputAction.search,
               style: GoogleFonts.inter(fontSize: 13, color: _kRoseDeep),
@@ -1028,49 +1352,12 @@ class _BuilderPageState extends State<BuilderPage> {
                   borderSide: const BorderSide(color: _kAmber, width: 1.5),
                 ),
               ),
-            ),
-          ],
-        ],
-      ),
-    );
+            );
   }
 
-  Widget _buildFlowerSelection() {
-    return _buildAestheticPanel(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Row(
-                children: [
-                  const Icon(Icons.local_florist, size: 14, color: _kAmberDeep),
-                  const SizedBox(width: 6),
-                  Text(
-                    'FLOWERS',
-                    style: GoogleFonts.inter(
-                        fontSize: 10,
-                        fontWeight: FontWeight.bold,
-                        color: _kRoseDeep,
-                        letterSpacing: 1.5),
-                  ),
-                ],
-              ),
-              IconButton(
-                icon: Icon(_isFlowersMinimized ? Icons.add : Icons.remove,
-                    size: 14, color: _kRoseDeep),
-                padding: EdgeInsets.zero,
-                constraints: const BoxConstraints(),
-                onPressed: () =>
-                    setState(() => _isFlowersMinimized = !_isFlowersMinimized),
-              ),
-            ],
-          ),
-          if (!_isFlowersMinimized) ...[
-            const SizedBox(height: 10),
-            Expanded(
-              child: StreamBuilder<List<Map<String, dynamic>>>(
+  // The live list of flowers. `compact` makes each card a bit smaller so MORE cards fit on a phone.
+  Widget _buildFlowerList({bool compact = false}) {
+    return StreamBuilder<List<Map<String, dynamic>>>(
                 stream: _inventoryStream,
                 builder: (context, snapshot) {
                   // A real problem (no permission, no network...) is shown, not hidden.
@@ -1133,15 +1420,10 @@ class _BuilderPageState extends State<BuilderPage> {
                     itemCount: flowers.length,
                     padding: EdgeInsets.zero,
                     itemBuilder: (context, index) =>
-                        _buildFlowerRow(flowers[index]),
+                        _buildFlowerRow(flowers[index], compact: compact),
                   );
                 },
-              ),
-            ),
-          ],
-        ],
-      ),
-    );
+              );
   }
 
   // One small centered message (error / empty / no match) with a button.
@@ -1182,7 +1464,7 @@ class _BuilderPageState extends State<BuilderPage> {
   }
 
   // One flower card in the list: photo, name, price, and the - / + counter.
-  Widget _buildFlowerRow(Map<String, dynamic> f) {
+  Widget _buildFlowerRow(Map<String, dynamic> f, {bool compact = false}) {
     final int count = _getItemCount(f['id']);
     final bool selected = count > 0;
     final bool hasModel = _isHttpUrl(f['model']);
@@ -1191,8 +1473,8 @@ class _BuilderPageState extends State<BuilderPage> {
     _isHttpUrl(f['image']) ? (f['image'] as String).trim() : '';
 
     return Container(
-      margin: const EdgeInsets.only(bottom: 10),
-      padding: const EdgeInsets.all(8),
+      margin: EdgeInsets.only(bottom: compact ? 7 : 10),
+      padding: EdgeInsets.all(compact ? 6 : 8),
       decoration: BoxDecoration(
         // Solid light colours: text stays readable in light AND dark mode.
         color: selected ? const Color(0xFFFFF4D6) : Colors.white.withOpacity(0.92),
@@ -1204,8 +1486,8 @@ class _BuilderPageState extends State<BuilderPage> {
       child: Row(
         children: [
           Container(
-            width: 44,
-            height: 44,
+            width: compact ? 38 : 44,
+            height: compact ? 38 : 44,
             decoration: BoxDecoration(
               color: _kBlush,
               borderRadius: BorderRadius.circular(12),
@@ -1288,43 +1570,6 @@ class _BuilderPageState extends State<BuilderPage> {
     );
   }
 
-  // The "WRAPPER COLOUR" panel: a row of round swatches.
-  Widget _buildWrapperColorSection() {
-    return _buildAestheticPanel(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              const Icon(Icons.palette_outlined, size: 14, color: _kAmberDeep),
-              const SizedBox(width: 6),
-              Text(
-                'WRAPPER COLOUR',
-                style: GoogleFonts.inter(
-                    fontSize: 10,
-                    fontWeight: FontWeight.bold,
-                    color: _kRoseDeep,
-                    letterSpacing: 1.5),
-              ),
-              const Spacer(),
-              Text(
-                _wrapSwatch.name,
-                style: GoogleFonts.inter(fontSize: 10, color: Colors.grey[600]),
-              ),
-            ],
-          ),
-          const SizedBox(height: 10),
-          SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            child: Row(
-              children: _kWrapSwatches.map(_buildWrapSwatch).toList(),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
   // One round colour button. The picked one gets an amber ring.
   Widget _buildWrapSwatch(_WrapSwatch swatch) {
     final bool picked = identical(swatch, _wrapSwatch);
@@ -1350,80 +1595,6 @@ class _BuilderPageState extends State<BuilderPage> {
         child: swatch.color == null
             ? const Icon(Icons.format_color_reset, size: 15, color: _kRose)
             : null,
-      ),
-    );
-  }
-
-  Widget _buildSummaryPanel() {
-    final int stems = _selectedItems.length;
-    return _buildAestheticPanel(
-      child: Column(
-        children: [
-          Row(
-            children: [
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text('TOTAL',
-                        style: GoogleFonts.inter(
-                            fontSize: 10,
-                            fontWeight: FontWeight.bold,
-                            color: _kRoseDeep,
-                            letterSpacing: 1.5)),
-                    Text(
-                        stems == 0
-                            ? 'Your bouquet is empty'
-                            : '$stems ${stems == 1 ? 'stem' : 'stems'} + wrapping',
-                        style: GoogleFonts.inter(
-                            fontSize: 10, color: Colors.grey[600])),
-                  ],
-                ),
-              ),
-              Text('₱${_total.toStringAsFixed(2)}',
-                  style: GoogleFonts.cormorantGaramond(
-                      fontWeight: FontWeight.bold,
-                      fontSize: 22,
-                      color: _kAmberDeep)),
-              IconButton(
-                icon: Icon(
-                    _isSummaryMinimized
-                        ? Icons.keyboard_arrow_up
-                        : Icons.keyboard_arrow_down,
-                    size: 18,
-                    color: _kRoseDeep),
-                padding: const EdgeInsets.only(left: 6),
-                constraints: const BoxConstraints(),
-                onPressed: () =>
-                    setState(() => _isSummaryMinimized = !_isSummaryMinimized),
-              ),
-            ],
-          ),
-          if (!_isSummaryMinimized) ...[
-            const SizedBox(height: 10),
-            _buildSummaryLine('Flowers', _subtotal),
-            _buildSummaryLine('Wrapping', _customizationCost),
-            const SizedBox(height: 10),
-            SizedBox(
-              width: double.infinity,
-              child: ElevatedButton.icon(
-                onPressed: _initiateCheckout,
-                icon: const Icon(Icons.shopping_bag_outlined, size: 18),
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: _kAmber,
-                  foregroundColor: Colors.white,
-                  elevation: 0,
-                  padding: const EdgeInsets.symmetric(vertical: 12),
-                  shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(14)),
-                ),
-                label: const Text('CHECKOUT',
-                    style: TextStyle(
-                        fontWeight: FontWeight.bold, letterSpacing: 1.1)),
-              ),
-            ),
-          ],
-        ],
       ),
     );
   }
@@ -1499,16 +1670,27 @@ const CONFIG = {
   wrapperTiltXDeg: 0,    // use 90, -90 or 180 if wrapper.glb loads lying down / upside down
   mouthRatio: 0.70,      // width of the wrapper OPENING as a fraction of the wrapper's widest width
   mouthY: 0.79,          // height of the opening plane (fraction of wrapper height; the tallest paper tips are higher)
-  headLift: 0.0,        // height of the head centres vs the wrapper rim (fraction of wrapper height; negative = nested slightly inside)
-  dome: 0.08,            // the middle heads sit this much higher than the edge ones (a gentle dome, like a real bouquet)
-  spread: 0.72,          // how far from the middle the outer heads may go (fraction of the opening radius)
+  backPull: 0.5,         // back-row flowers stand this fraction of their distance from the middle (1 = unchanged, smaller = deeper inside the paper)
+  backLift: 0.03,       // the BACK row's head centres vs the top edge of the paper at the back (fraction of wrapper height). 0 = centre right on the edge, negative = deeper
+  headLift: 0.05,        // height of the head centres vs the wrapper rim (fraction of wrapper height): the heads rise just above the paper and the stems go down INSIDE the wrapper opening
+  dome: 0.06,            // the middle heads sit this much higher than the edge ones (a gentle dome, like a real bouquet)
+  spread: 1.0,           // how wide the rows may be (fraction of the opening radius)
   headWidth: 0.38,       // width of EVERY flower head, as a fraction of the wrapper opening (never changes with the count)
   gap: 0.90,             // spacing between heads when there is room (1 = just touching, lower = overlapping a bit)
   headFrac: 0.88,        // fallback only: how high up a flower its head centre is (each model is measured)
   faceAxis: 'z',         // which way the flower's FACE points in its own 3D model when the stem is upright:
                          //   'z' = toward you (most models), '-z', 'x', '-x', or 'y' = straight up along the stem
-  fanYawDeg: 50,         // flowers on the left/right turn their faces this much to the left/right (a fan, like a real bouquet)
-  faceElevationDeg: 40,  // how far the faces tilt UP from sideways (0 = look straight out, 90 = look straight up)
+  // Florist rows, seen from the FRONT (the side the customer looks at). The rows step up toward the back
+  // like seats in a theatre, so every flower shows its face and none hides behind another:
+  //   front row  = the lowest, nearest to you (the focal flowers)
+  //   middle row = one step up
+  //   back row   = the tallest (the "tall back" of the bouquet)
+  frontElevDeg: 34,      // how far the FRONT row's faces tilt up (0 = look straight out, 90 = look straight up)
+  backElevDeg: 52,       // ... the BACK row's faces (higher rows look up a bit more, toward the camera above)
+  rowStep: 0.42,         // how much higher each row stands than the one in front (fraction of the head width)
+  rowArc: 0.35,          // how much each row curves: its ends sit lower and further back than its middle (0 = flat wall)
+  fanYawDeg: 36,         // flowers on the left/right turn their faces this much outward (a gentle fan)
+  hideStems: false,      // true = cut the stems off and show only the heads; false = keep the whole flower from the server, stem included
   clipBelow: 0.55,       // flower parts below this point inside the wrapper are hidden (0 = at the waist, 1 = at the rim)
   camLift: 0.25,         // how far above the bouquet the camera sits (0 = eye level, bigger = looks more down into it)
   autoSpin: 0,           // 0 = the bouquet only turns when the customer drags it
@@ -1605,7 +1787,7 @@ let desired = [];           // [{src, count}] sent by Flutter
 //   waistY = height of the narrow "tie" where the stems are gathered
 //   rimY   = height of the top edge
 //   openR  = radius of the opening at the top
-let fit = { waistY: CONFIG.wrapperHeight * 0.4, rimY: CONFIG.wrapperHeight, openR: CONFIG.wrapperHeight * 0.35 };
+let fit = { waistY: CONFIG.wrapperHeight * 0.4, rimY: CONFIG.wrapperHeight, openR: CONFIG.wrapperHeight * 0.35, backTop: CONFIG.wrapperHeight * 0.95 };
 let wrapperColor = '';      // '' = keep the wrapper's own colours
 let wrapperVisible = true;
 
@@ -1662,6 +1844,22 @@ function measureWrapper() {
 
   // The opening: the widest part of the wrapper is its full width; the mouth is a fixed
   // share of that. (Reading the opening from the paper tips is unreliable: they are thin.)
+  // Top edge of the paper at the BACK: the back flowers must stand right at it, so that from behind
+  // you only see their heads above the wrapping and the stems stay hidden behind the paper.
+  // (The 85th percentile ignores a few thin paper tips that stick up.)
+  const backYs = [];
+  wrapperGroup.traverse(o => {
+    if (!o.isMesh || !o.geometry.attributes.position) return;
+    const pos = o.geometry.attributes.position;
+    for (let k = 0; k < pos.count; k++) {
+      v.fromBufferAttribute(pos, k).applyMatrix4(o.matrixWorld);
+      if (v.y < H * 0.5 || Math.hypot(v.x, v.z) < 0.3) continue;
+      let a = Math.atan2(v.x, v.z); if (a < 0) a += Math.PI * 2;      // 0 = front, PI = back
+      if (Math.abs(a - Math.PI) < 0.9) backYs.push(v.y);
+    }
+  });
+  backYs.sort((a, b) => a - b);
+  fit.backTop = backYs.length > 20 ? backYs[Math.floor(backYs.length * 0.85)] : H * 0.95;
   const maxR = Math.max.apply(null, widest);
   fit.openR = Math.max(H * 0.2, CONFIG.mouthRatio * maxR);
   fit.rimY = CONFIG.mouthY * H;                                   // the plane the heads sit on
@@ -1670,30 +1868,43 @@ function measureWrapper() {
        ' mouthR=' + fit.openR.toFixed(2) + ' mouthY=' + fit.rimY.toFixed(2));
 }
 
-// Where do the heads go? A list of {x, z, u} spots on the wrapper opening.
-//   u = 0 in the middle ... 1 at the outer edge (used to make a gentle dome).
-const GOLDEN = 2.399963;   // golden angle: spreads points evenly, like sunflower seeds
+// Where do the heads go? Rows, like a florist's stepped bouquet seen from the front.
+// Each spot: x, z = position on the wrapper opening;  h = how many row-steps it stands above the front row;
+//            ox, oz = the way the face looks (to the front, fanned a little left/right);  e = face tilt up (degrees).
 function layoutHeads(n, headW, R) {
+  // How many rows, and how many flowers in each (counted from the BACK row to the FRONT row).
+  const rows = n <= 3 ? 1 : n <= 6 ? 2 : n <= 11 ? 3 : n <= 18 ? 4 : 5;
+  const weights = [];
+  for (let r = 0; r < rows; r++) weights.push(1.25 - 0.25 * (r / Math.max(1, rows - 1)));   // the back row is a little wider
+  const wsum = weights.reduce((a, b) => a + b, 0);
+  const counts = weights.map(w => Math.max(1, Math.floor(n * w / wsum)));
+  let total = counts.reduce((a, b) => a + b, 0);
+  for (let r = 0; total < n; r = (r + 1) % rows) { counts[r]++; total++; }            // hand out leftovers, back row first
+  for (let r = rows - 1; total > n; r = (r - 1 + rows) % rows) { if (counts[r] > 1) { counts[r]--; total--; } }
+
   const pts = [];
-  if (n === 1) return [{ x: 0, z: 0, u: 0 }];
-  if (n <= 6) {
-    // A few flowers: one in the middle (from 5 up) and the rest in a ring, just touching.
-    const ring = n >= 5 ? n - 1 : n;
-    const rho = Math.min(R, (headW * 0.5 / Math.sin(Math.PI / ring)) * 0.9);
-    if (n >= 5) pts.push({ x: 0, z: 0, u: 0 });
-    for (let k = 0; k < ring; k++) {
-      const a = (k / ring) * Math.PI * 2 + 0.4;
-      pts.push({ x: Math.sin(a) * rho, z: -Math.cos(a) * rho, u: rho / R });
+  // A big bouquet must not become a tall tower: the whole stack may rise at most ~1.1 head-widths, so the steps shrink when there are many rows.
+  const squeeze = rows > 1 ? Math.min(1, 1.1 / (CONFIG.rowStep * (rows - 1))) : 1;
+  const depth = rows === 1 ? 0 : Math.min(R * 0.9, headW * 0.55 * (rows - 1));   // how far the back row sits behind the front row
+  for (let r = 0; r < rows; r++) {
+    const t = rows === 1 ? 1 : r / (rows - 1);          // 0 = back row ... 1 = front row
+    const cnt = counts[r];
+    const z = (t - 0.5) * depth;                          // back row at -z, front row at +z
+    const half = R * (0.72 + 0.2 * (1 - t));              // the back row may be a little wider
+    const gapX = cnt === 1 ? 0 : Math.min(headW * 0.92, (2 * half) / (cnt - 1));
+    for (let k = 0; k < cnt; k++) {
+      const x = (k - (cnt - 1) / 2) * gapX;               // centred; rows with a different count land BETWEEN each other
+      const xn = Math.max(-1, Math.min(1, x / Math.max(R, 1e-6)));
+      const yaw = THREE.MathUtils.degToRad(CONFIG.fanYawDeg) * xn;
+      const bow = xn * xn;                                // 0 in the middle of the row ... 1 at its ends
+      pts.push({
+        x: x,
+        z: z - bow * headW * CONFIG.rowArc,               // the ends of a row curve BACK, so the row is an arc (a dome), not a flat wall
+        h: ((1 - t) * (rows - 1) - bow * CONFIG.rowArc * 1.4) * squeeze + (rows === 1 ? 1.2 : 0),   // ... and a little lower (a lone row is lifted so the paper in front does not hide it)
+        ox: Math.sin(yaw), oz: Math.cos(yaw),
+        e: CONFIG.frontElevDeg + (CONFIG.backElevDeg - CONFIG.frontElevDeg) * (1 - t)
+      });
     }
-    return pts;
-  }
-  // Many flowers: a sunflower-seed spiral. The heads keep their size and spacing;
-  // only when the opening is full do they start to overlap (the spiral is squeezed to fit).
-  const c = Math.min(headW * CONFIG.gap / 1.8, R / Math.sqrt(n));
-  for (let i = 0; i < n; i++) {
-    const r = c * Math.sqrt(i + 0.5);
-    const a = i * GOLDEN;
-    pts.push({ x: Math.sin(a) * r, z: -Math.cos(a) * r, u: r / R });
   }
   return pts;
 }
@@ -1716,23 +1927,20 @@ function applyFlowerClip() {
   }));
 }
 
-// Turns a flower so (1) its stem points along `dir` and (2) its FACE looks toward the
-// FRONT of the bouquet and a bit upward, fanned slightly to the left or right depending
-// on which side of the bouquet the flower is on. Like a real florist bouquet, nothing
-// faces the back: from behind you only see the wrapper. (The flowers cannot be turned
-// one by one, so they are placed facing the right way from the start.)
+// Turns a flower so (1) its stem points along `dir` and (2) its FACE looks straight OUT
+// from the middle of the bouquet (and a bit upward). So the flowers on the left look left,
+// the ones at the back look back, the ones in front look at you: the bouquet is full of
+// faces from EVERY side, like a real florist's round bouquet. (The flowers cannot be
+// turned one by one, so they are placed facing the right way from the start.)
 const _Y = new THREE.Vector3(), _Z = new THREE.Vector3(), _X = new THREE.Vector3(), _F = new THREE.Vector3();
 const _M = new THREE.Matrix4();
 function orientFlower(q, dir, p, i) {
   if (CONFIG.faceAxis === 'y') { q.setFromUnitVectors(UP, dir); return; }
 
-  // The direction the face should look: toward the front (+z), fanned left/right by
-  // where the flower stands (left flowers look a bit left, right ones a bit right),
-  // and tilted upward.
-  const xn = Math.max(-1, Math.min(1, p.x / (fit.openR * CONFIG.spread)));
-  const yaw = THREE.MathUtils.degToRad(CONFIG.fanYawDeg) * xn;
-  const elev = THREE.MathUtils.degToRad(CONFIG.faceElevationDeg + 8 * Math.sin(i * 2.1));
-  _F.set(Math.sin(yaw) * Math.cos(elev), Math.sin(elev), Math.cos(yaw) * Math.cos(elev)).normalize();
+  // The direction the face should look: to the front, fanned a little left/right (p.ox, p.oz), tilted up
+  // by this row's angle (p.e), plus a tiny wobble per flower so they are not all identical.
+  const elev = THREE.MathUtils.degToRad(p.e + 3 * Math.sin(i * 2.1));
+  _F.set(p.ox * Math.cos(elev), Math.sin(elev), p.oz * Math.cos(elev)).normalize();
 
   // Keep the face direction at a right angle to the stem, then build the flower's 3 axes.
   _Y.copy(dir);
@@ -1767,19 +1975,32 @@ function rebuild() {
   }
 
   const n = list.length;
-  if (n === 0) return;
+  if (n === 0) { measureView(); fitCamera(); return; }
   const H = CONFIG.wrapperHeight;
   const headW = CONFIG.headWidth * 2 * fit.openR;        // the SAME for every flower, whatever n is
   const spots = layoutHeads(n, headW, fit.openR * CONFIG.spread);
-  const base = new THREE.Vector3(0, fit.waistY, 0);      // where all the stems gather
+  const hMax = Math.max(0.0001, ...spots.map(q => q.h));
+  const hMin = Math.min(...spots.map(q => q.h));
+  const oneRow = hMax - hMin < 0.001;                              // 1-3 flowers: all in one row
 
   list.forEach((tpl, i) => {
     const p = spots[i];
     const headFrac = tpl.userData.headFrac || CONFIG.headFrac;   // measured on this flower model
 
     // 1. Where the head centre must end up.
-    const headY = fit.rimY + CONFIG.headLift * H + CONFIG.dome * H * (1 - p.u * p.u);
-    const target = new THREE.Vector3(p.x, headY, p.z);
+    // Row height: each row stands `rowStep` head-widths higher than the one in front of it (back row = tallest).
+    // The front row stands just above the paper's front lip, the back row stands right at the top edge
+    // of the tall paper at the back (so its stems are hidden behind it); rows in between are spread evenly.
+    const depth = oneRow ? 0.85 : Math.min(1, Math.max(0, (p.h - hMin) / (hMax - hMin)));   // 0 = front row, 1 = back row
+    const frontY = fit.rimY + CONFIG.headLift * H;
+    const backY = Math.max(frontY + 0.04, fit.backTop + CONFIG.backLift * H);
+    const headY = frontY + (backY - frontY) * depth;
+    // Back-row flowers are pulled a little towards the middle, deeper inside the paper.
+    const pz = p.z < 0 ? p.z * CONFIG.backPull : p.z;
+    const target = new THREE.Vector3(p.x, headY, pz);
+    // Each stem starts a little off-centre (a third of the way towards its head), so the stems
+    // stand nearly upright inside the paper instead of fanning out like a spider and poking out.
+    const base = new THREE.Vector3(p.x * 0.33, fit.waistY, pz * 0.33);
     const dir = target.clone().sub(base).normalize();    // the way the stem leans
 
     // 2. Size: every head has the same width. It depends only on the flower model and
@@ -1798,6 +2019,7 @@ function rebuild() {
     pivot.position.copy(target).addScaledVector(dir, -headFrac * s);
     flowerGroup.add(pivot);
   });
+  measureView(); fitCamera();
 }
 
 async function setWrapper(b64) {
@@ -1873,6 +2095,30 @@ async function loadFlowerBuffer(src, buffer) {
   holder.userData.headFrac = cnt ? Math.min(0.98, Math.max(0.6, sum / cnt / SL)) : CONFIG.headFrac;
   // A head is never thinner than 12% or wider than 60% of the flower's height.
   holder.userData.width = Math.min(0.6, Math.max(0.12, topMax * 2));
+  // Head only: walk down from the top while the flower is still as wide as the head. The first
+  // place where it suddenly gets thin is where the stem starts, so everything below it is removed.
+  // (Only triangles are removed. The head's size and position were measured above and do not change.)
+  if (CONFIG.hideStems) {
+    let start = SL;
+    for (let s = SL - 1; s >= Math.floor(SL * 0.25); s--) {
+      if (wide[s] >= topMax * 0.45) start = s; else break;
+    }
+    const cutY = start / SL + 1.0 / SL;                 // a hair below the head, so no gap shows
+    if (start < SL && cutY > 0.25 && cutY < holder.userData.headFrac - 0.08) {
+      holder.traverse(o => {
+        if (!o.isMesh || !o.geometry.attributes.position) return;
+        const g = o.geometry, pos = g.attributes.position;
+        let idx = g.index ? Array.from(g.index.array) : Array.from({ length: pos.count }, (_, k) => k);
+        const keep = [];
+        for (let t = 0; t + 2 < idx.length; t += 3) {
+          let cy = 0;
+          for (let k = 0; k < 3; k++) { v.fromBufferAttribute(pos, idx[t + k]).applyMatrix4(o.matrixWorld); cy += v.y; }
+          if (cy / 3 >= cutY) keep.push(idx[t], idx[t + 1], idx[t + 2]);
+        }
+        if (keep.length >= 9) g.setIndex(keep);          // never leave a flower empty
+      });
+    }
+  }
   post('info:flower ' + src.slice(-40) + ' headFrac=' + holder.userData.headFrac.toFixed(2) +
        ' headWidth(at height 1)=' + (topMax * 2).toFixed(2));
   modelCache[src] = holder;
@@ -1896,7 +2142,7 @@ async function loadFlowerFromUrl(src) {
 // ---- Functions Flutter calls ----------------------------------------------
 window.bloomSetWrapper = b64 => { setWrapper(b64).catch(fail); };
 window.bloomSetWrapperColor = hex => { wrapperColor = hex || ''; applyWrapperColor(); };
-window.bloomShowWrapper = visible => { wrapperVisible = !!visible; wrapperGroup.visible = wrapperVisible; applyFlowerClip(); };
+window.bloomShowWrapper = visible => { wrapperVisible = !!visible; wrapperGroup.visible = wrapperVisible; applyFlowerClip(); measureView(); fitCamera(); };
 window.bloomLoadModel = (src, b64) => {
   loadFlower(src, b64).catch(err => post('modelerror:' + src + '|' + ((err && err.message) || err)));
 };
@@ -1905,22 +2151,109 @@ window.bloomLoadUrl = src => {
 };
 window.bloomSetFlowers = list => { desired = list || []; rebuild(); };
 
-// ---- Camera: always fits the whole bouquet, on any screen shape ------------
-function fitCamera() {
-  const w = window.innerWidth, h = window.innerHeight;
+// Photo of the bouquet, sent to Flutter as a JPG.
+// The photo is ALWAYS a fixed 900 x 900 square showing the bouquet from the front, centred and
+// fully inside the picture. It does not depend on the size or shape of the 3D view on the phone
+// (before, it copied the view, so a narrow view gave a thin strip with a tiny bouquet).
+// Steps: draw the scene at 900 x 900 -> put it on a soft cream background -> send -> put the
+// view back exactly as it was.
+window.bloomCapture = () => {
+  const SIZE = 900;
+  const oldRotation = spin.rotation.y;
+  const oldRatio = renderer.getPixelRatio();
+  try {
+    renderer.setPixelRatio(1);
+    spin.rotation.y = 0;                    // the front of the bouquet faces the camera
+    fitCamera(SIZE, SIZE, false);           // camera fits the whole bouquet into a square
+    renderer.render(scene, camera);         // rendering and reading in the same step = never blank
+    const out = document.createElement('canvas');
+    out.width = SIZE;
+    out.height = SIZE;
+    const ctx = out.getContext('2d');
+    ctx.fillStyle = '#FFF7F5';
+    ctx.fillRect(0, 0, SIZE, SIZE);
+    ctx.drawImage(renderer.domElement, 0, 0, SIZE, SIZE);
+    post('shot:' + out.toDataURL('image/jpeg', 0.9).split(',')[1]);
+  } catch (e) {
+    post('shot-error');
+  } finally {
+    spin.rotation.y = oldRotation;
+    renderer.setPixelRatio(oldRatio);
+    fitCamera();                            // back to the size of the real view
+  }
+};
+
+// ---- Camera: always fits the WHOLE bouquet, as big as the space allows ------
+// It measures the real bouquet (wrapper + flowers + stems), then pulls the camera back only
+// as far as needed so every part of it (also while it turns) stays inside the view.
+// Big view (panel hidden) = big bouquet. Small view (panel open) = smaller bouquet, never cut.
+const view = { minY: 0, maxY: CONFIG.viewHeight, wrapR: CONFIG.viewWidth / 2, flowerR: 0 };
+
+function reach(box) {
+  // The bouquet turns around its middle, so the widest reach in ANY direction counts.
+  return Math.max(Math.abs(box.min.x), Math.abs(box.max.x), Math.abs(box.min.z), Math.abs(box.max.z));
+}
+
+function measureView() {
+  const wBox = new THREE.Box3(), fBox = new THREE.Box3();
+  const hasW = wrapperVisible && wrapperGroup.children.length > 0;
+  const hasF = flowerGroup.children.length > 0;
+  if (hasW) wBox.expandByObject(wrapperGroup);
+  if (hasF) fBox.expandByObject(flowerGroup);
+  if (!hasW && !hasF) return;
+  const all = new THREE.Box3();
+  if (hasW) all.union(wBox);
+  if (hasF) all.union(fBox);
+  view.minY = hasW ? 0 : all.min.y;   // stems below the wrapper tip are hidden inside it
+  view.maxY = all.max.y;
+  view.wrapR = hasW ? reach(wBox) : 0;
+  view.flowerR = hasF ? reach(fBox) : 0;
+}
+
+const _fitPt = new THREE.Vector3();
+
+function fitCamera(forceW, forceH, updateStyle) {
+  // No arguments = fit the real view. bloomCapture passes its own square size.
+  const w = forceW || window.innerWidth, h = forceH || window.innerHeight;
   if (!w || !h) return;
-  renderer.setSize(w, h);
+  renderer.setSize(w, h, updateStyle !== false);
   camera.aspect = w / h;
-  const half = Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2);
-  const distH = (CONFIG.viewHeight / 2) / half;
-  const distW = (CONFIG.viewWidth / 2) / (half * camera.aspect);
-  const dist = Math.max(distH, distW);
-  camera.position.set(0, CONFIG.lookY + dist * CONFIG.camLift, dist);   // a bit from above, so the flowers inside the opening are visible
-  camera.lookAt(0, CONFIG.lookY, 0);
-  camera.updateProjectionMatrix();
+
+  // A cloud of points that wraps the bouquet: rings (at every height) as wide as the bouquet is there.
+  const spanY = Math.max(0.5, view.maxY - view.minY);
+  const centreY = (view.minY + view.maxY) / 2;
+  const wr = view.wrapR, fr = view.flowerR;
+  const rings = [
+    [view.minY, Math.max(wr * 0.5, fr * 0.2)],
+    [view.minY + spanY * 0.45, Math.max(wr, fr * 0.6)],
+    [view.minY + spanY * 0.80, Math.max(wr * 0.95, fr)],
+    [view.maxY, Math.max(wr * 0.5, fr)]
+  ];
+  const pts = [];
+  rings.forEach(([y, r]) => {
+    const rr = Math.max(r, 0.15);
+    for (let k = 0; k < 16; k++) {
+      const a = k / 16 * Math.PI * 2;
+      pts.push(new THREE.Vector3(Math.cos(a) * rr, y, Math.sin(a) * rr));
+    }
+  });
+
+  // Pull the camera back until the widest/tallest point sits at 92% of the view, a few passes.
+  const FILL = 0.92;
+  let dist = 6;
+  for (let it = 0; it < 8; it++) {
+    camera.position.set(0, centreY + dist * CONFIG.camLift, dist);   // a bit from above, so the flowers inside the opening are visible
+    camera.lookAt(0, centreY, 0);
+    camera.updateProjectionMatrix();
+    camera.updateMatrixWorld(true);
+    let m = 0;
+    pts.forEach(p => { _fitPt.copy(p).project(camera); m = Math.max(m, Math.abs(_fitPt.x), Math.abs(_fitPt.y)); });
+    if (!m) break;
+    dist = Math.max(1.5, dist * m / FILL);
+  }
 }
 fitCamera();
-window.addEventListener('resize', fitCamera);
+window.addEventListener('resize', () => fitCamera());
 
 // ---- Drag sideways to turn the bouquet 360 degrees (no auto-spin) ------------
 let dragging = false;
@@ -1951,4 +2284,4 @@ post('ready');   // tells Flutter: "send me the models now"
 </body>
 </html>
 ''';
-}
+}
