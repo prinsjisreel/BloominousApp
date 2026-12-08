@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Splash screen for Android 12 and newer, phone in Dark mode -->
+    <style name="LaunchTheme" parent="@android:style/Theme.Black.NoTitleBar">
+        <item name="android:windowBackground">@drawable/launch_background</item>
+
+        <!-- Full-screen color behind the logo (Bloominous amber) -->
+        <item name="android:windowSplashScreenBackground">#F59E0B</item>
+
+        <!-- The logo (with its cream circle) Android places in the middle -->
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/splash_logo</item>
+    </style>
+</resources>
